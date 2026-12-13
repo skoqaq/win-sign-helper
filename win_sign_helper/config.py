@@ -1,0 +1,133 @@
+"""Configuration loading for win-sign-helper.
+
+Precedence: dataclass defaults < ``~/.win-sign-helper.json`` < environment variables.
+
+Secrets (``CERTUM_OTP`` / ``CERTUM_TOKEN``) are deliberately never read from,
+written to, or persisted in the configuration file. They are consumed only from
+the process environment at signing time.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "SignConfig",
+    "load_config",
+    "DEFAULT_CONFIG_PATH",
+    "VALID_BACKENDS",
+    "VALID_DIGEST_ALGORITHMS",
+]
+
+DEFAULT_CONFIG_PATH = Path.home() / ".win-sign-helper.json"
+
+VALID_BACKENDS = ("auto", "signtool", "ssign")
+VALID_DIGEST_ALGORITHMS = ("sha256", "sha384", "sha512")
+
+#: Environment variable -> ``SignConfig`` field name.
+_ENV_OVERRIDES: dict[str, str] = {
+    "WIN_SIGN_BACKEND": "backend",
+    "WIN_SIGN_THUMBPRINT": "thumbprint",
+    "WIN_SIGN_TSA_URL": "timestamp_url",
+    "WIN_SIGN_DIGEST_ALG": "digest_algorithm",
+    "WIN_SIGN_GPG_KEY": "gpg_key",
+    "WIN_SIGN_SIGNTOOL_PATH": "signtool_path",
+    "WIN_SIGN_SSIGN_PATH": "ssign_path",
+    "WIN_SIGN_GPG_PATH": "gpg_path",
+}
+
+#: Keys that must never be accepted from, or written to, the on-disk config.
+_FORBIDDEN_KEYS = frozenset({"CERTUM_OTP", "CERTUM_TOKEN"})
+
+
+@dataclass
+class SignConfig:
+    """Resolved signing configuration."""
+
+    backend: str = "auto"
+    thumbprint: str | None = None
+    timestamp_url: str = "http://time.certum.pl"
+    digest_algorithm: str = "sha256"
+    gpg_key: str | None = None
+    signtool_path: str | None = None
+    ssign_path: str | None = None
+    gpg_path: str | None = None
+
+
+def _field_names() -> set[str]:
+    return {f.name for f in fields(SignConfig)}
+
+
+def _read_config_file(path: Path) -> dict[str, Any]:
+    """Read a JSON config file, returning ``{}`` when it is absent or unusable.
+
+    A malformed or unreadable file is treated as "no overrides" rather than a
+    hard failure: signing should not be blocked by a stale dotfile.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def load_config(config_path: Path | None = None) -> SignConfig:
+    """Build a :class:`SignConfig` from defaults, a JSON file, and the environment.
+
+    Parameters
+    ----------
+    config_path:
+        Explicit JSON file to read. Defaults to ``~/.win-sign-helper.json``.
+        A missing file is not an error.
+    """
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+
+    known = _field_names()
+    values: dict[str, Any] = {}
+
+    for key, value in _read_config_file(path).items():
+        # Secrets are never sourced from disk, even if a user put them there.
+        if key.upper() in _FORBIDDEN_KEYS or key not in known:
+            continue
+        values[key] = value
+
+    for env_name, field_name in _ENV_OVERRIDES.items():
+        raw = os.environ.get(env_name)
+        if raw is None:
+            continue
+        value = raw.strip()
+        if not value:
+            continue
+        values[field_name] = value
+
+    config = SignConfig(**values)
+    _validate(config)
+    return config
+
+
+def _validate(config: SignConfig) -> None:
+    backend = (config.backend or "").strip().lower()
+    if backend not in VALID_BACKENDS:
+        raise ValueError(
+            f"invalid backend {config.backend!r}; expected one of "
+            + ", ".join(repr(b) for b in VALID_BACKENDS)
+        )
+    config.backend = backend
+
+    digest = (config.digest_algorithm or "").strip().lower()
+    if digest not in VALID_DIGEST_ALGORITHMS:
+        raise ValueError(
+            f"invalid digest_algorithm {config.digest_algorithm!r}; expected one of "
+            + ", ".join(repr(d) for d in VALID_DIGEST_ALGORITHMS)
+        )
+    config.digest_algorithm = digest

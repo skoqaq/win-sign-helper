@@ -1,0 +1,494 @@
+"""Authenticode signing and verification.
+
+Two backends are supported:
+
+``signtool``
+    The Windows SDK ``signtool.exe``, auto-discovered from the newest
+    ``Windows Kits\\10\\bin\\<version>\\<arch>`` directory, or PowerShell
+    ``Set-AuthenticodeSignature`` for ``.ps1`` scripts.
+
+``ssign``
+    Headless Certum SimplySign cloud signing. Credentials are passed to the
+    child process **only** through the environment; they must never appear on
+    a command line, where they would leak into process listings and shell
+    history.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .config import SignConfig
+
+__all__ = [
+    "find_signtool",
+    "find_ssign",
+    "resolve_backend",
+    "build_signtool_sign_cmd",
+    "build_ps1_sign_cmd",
+    "build_ssign_cmd",
+    "validate_ssign_env",
+    "sign_files",
+    "verify_file",
+    "KITS_BIN",
+    "ARCHES",
+]
+
+#: Root of the Windows 10/11 SDK ``bin`` directory holding ``signtool.exe``.
+KITS_BIN = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")
+
+#: Architecture sub-directories, in preference order.
+ARCHES = ("x64", "arm64", "x86")
+
+
+def _is_windows(platform_name: str | None) -> bool:
+    return (platform_name or sys.platform) == "win32"
+
+
+def _version_key(version: str) -> tuple[int, ...] | None:
+    """Return a sortable key for a SDK version directory, or ``None``."""
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        return None
+
+
+def find_signtool(
+    explicit_path: str | None = None,
+    kits_root: Path | None = None,
+) -> str | None:
+    """Locate ``signtool.exe``.
+
+    Resolution order: ``explicit_path`` (when it exists), ``signtool`` on
+    ``PATH``, then the highest-version SDK directory under ``kits_root``.
+    Within a version directory the architectures are tried in :data:`ARCHES`
+    order, so ``x64`` wins over ``arm64`` and ``x86``.
+    """
+    if explicit_path:
+        candidate = Path(explicit_path)
+        if candidate.exists():
+            return str(candidate)
+        return None
+
+    on_path = shutil.which("signtool")
+    if on_path:
+        return on_path
+
+    root = Path(kits_root) if kits_root is not None else KITS_BIN
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+
+    versions: list[tuple[tuple[int, ...], Path]] = []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        key = _version_key(entry.name)
+        if key is not None:
+            versions.append((key, entry))
+
+    for _, version_dir in sorted(versions, key=lambda item: item[0], reverse=True):
+        for arch in ARCHES:
+            exe = version_dir / arch / "signtool.exe"
+            if exe.exists():
+                return str(exe)
+    return None
+
+
+def find_ssign(explicit_path: str | None = None) -> str | None:
+    """Locate the ``ssign`` binary: explicit path, ``PATH``, then the CWD."""
+    if explicit_path:
+        candidate = Path(explicit_path)
+        if candidate.exists():
+            return str(candidate)
+        return None
+
+    on_path = shutil.which("ssign")
+    if on_path:
+        return on_path
+
+    cwd = Path.cwd()
+    for name in ("ssign.exe", "ssign"):
+        candidate = cwd / name
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def resolve_backend(
+    backend: str,
+    signtool_path: str | None = None,
+    ssign_path: str | None = None,
+    platform_name: str | None = None,
+) -> str:
+    """Resolve ``"auto"`` to a concrete backend name.
+
+    On Windows a locally available ``signtool`` is preferred; elsewhere
+    ``ssign`` is the only option. ``"auto"`` never fails, it falls back to
+    ``signtool`` so the caller can produce a precise "not found" error later.
+    """
+    normalized = (backend or "").strip().lower()
+    if normalized in ("signtool", "ssign"):
+        return normalized
+    if normalized != "auto":
+        raise ValueError(f"unknown backend: {backend!r}")
+
+    if _is_windows(platform_name):
+        if find_signtool(signtool_path):
+            return "signtool"
+        if find_ssign(ssign_path):
+            return "ssign"
+        return "signtool"
+    return "ssign"
+
+
+def build_signtool_sign_cmd(
+    signtool: str,
+    file_path: str | Path,
+    thumbprint: str | None = None,
+    timestamp_url: str = "http://time.certum.pl",
+    digest_alg: str = "sha256",
+) -> list[str]:
+    """Build a ``signtool sign`` command line with RFC 3161 timestamping."""
+    cmd = [
+        signtool,
+        "sign",
+        "/fd",
+        digest_alg,
+        "/tr",
+        timestamp_url,
+        "/td",
+        digest_alg,
+    ]
+    cmd.extend(["/sha1", thumbprint] if thumbprint else ["/a"])
+    cmd.append(str(file_path))
+    return cmd
+
+
+def _ps_literal(value: str) -> str:
+    """Escape a value for embedding in a PowerShell single-quoted string."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _powershell_shell() -> str:
+    """Prefer PowerShell 7 (``pwsh``) and fall back to Windows PowerShell."""
+    return shutil.which("pwsh") or "powershell"
+
+
+def build_ps1_sign_cmd(
+    file_path: str | Path,
+    thumbprint: str | None = None,
+    timestamp_url: str = "http://time.certum.pl",
+    digest_alg: str = "sha256",
+) -> list[str]:
+    """Build a PowerShell ``Set-AuthenticodeSignature`` command for a ``.ps1``.
+
+    The target file is passed as an argument (``$args[0]``) rather than
+    interpolated into the script, so paths containing quotes or ``$`` cannot
+    break out of the literal.
+    """
+    if thumbprint:
+        escaped = str(thumbprint).replace("'", "''")
+        cert_expr = f"Get-Item -LiteralPath 'Cert:\\CurrentUser\\My\\{escaped}'"
+    else:
+        cert_expr = (
+            "Get-ChildItem -Path 'Cert:\\CurrentUser\\My' -CodeSigningCert "
+            "| Select-Object -First 1"
+        )
+
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$cert = {cert_expr}; "
+        "if (-not $cert) { Write-Error 'No code signing certificate found'; exit 1 }; "
+        "Set-AuthenticodeSignature -FilePath $args[0] -Certificate $cert "
+        f"-HashAlgorithm {_ps_literal(digest_alg.upper())} "
+        f"-TimestampServer {_ps_literal(timestamp_url)}"
+    )
+
+    return [
+        _powershell_shell(),
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+        str(file_path),
+    ]
+
+
+def build_ssign_cmd(
+    ssign_bin: str,
+    file_paths: Sequence[str | Path],
+    output_dir: str | Path | None = None,
+    backup: bool = False,
+) -> list[str]:
+    """Build a single batched ``ssign`` invocation.
+
+    The returned argv never contains ``CERTUM_EMAIL``, ``CERTUM_OTP`` or
+    ``CERTUM_TOKEN``; those travel through the environment only.
+    """
+    cmd: list[str] = [ssign_bin]
+    if output_dir:
+        cmd.extend(["-o", str(output_dir)])
+    if backup:
+        cmd.append("--backup")
+    cmd.extend(str(p) for p in file_paths)
+    return cmd
+
+
+def validate_ssign_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a plain environment dict, ensuring Certum credentials are present.
+
+    Raises
+    ------
+    ValueError
+        If ``CERTUM_EMAIL`` is missing/empty, or neither ``CERTUM_OTP`` nor
+        ``CERTUM_TOKEN`` is set.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    resolved = {str(k): str(v) for k, v in source.items()}
+
+    missing: list[str] = []
+    if not resolved.get("CERTUM_EMAIL", "").strip():
+        missing.append("CERTUM_EMAIL")
+    if not (
+        resolved.get("CERTUM_OTP", "").strip() or resolved.get("CERTUM_TOKEN", "").strip()
+    ):
+        missing.append("CERTUM_OTP or CERTUM_TOKEN")
+
+    if missing:
+        raise ValueError(
+            "missing Certum SimplySign credentials in environment: "
+            + ", ".join(missing)
+            + ". These must be exported as environment variables; they are never "
+            "passed on the command line."
+        )
+    return resolved
+
+
+def _run(cmd: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=dict(env) if env is not None else None,
+        check=False,
+    )
+
+
+def _result(
+    *,
+    file: str,
+    files: list[str],
+    backend: str,
+    command: list[str],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    return {
+        "file": file,
+        "files": files,
+        "backend": backend,
+        "command": command,
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "dry_run": dry_run,
+    }
+
+
+def sign_files(
+    files: Sequence[str | Path],
+    config: SignConfig,
+    *,
+    output_dir: str | Path | None = None,
+    backup: bool = False,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Sign ``files`` using the configured backend.
+
+    ``.ps1`` scripts are always signed through PowerShell. Other files use
+    ``signtool`` one invocation per file, or a single batched ``ssign``
+    invocation for all of them.
+
+    With ``dry_run=True`` nothing is executed: the commands are built and
+    returned with ``returncode`` 0 and empty output.
+    """
+    backend = resolve_backend(config.backend, config.signtool_path, config.ssign_path)
+    paths = [str(f) for f in files]
+
+    ps1_files = [p for p in paths if Path(p).suffix.lower() == ".ps1"]
+    other_files = [p for p in paths if Path(p).suffix.lower() != ".ps1"]
+
+    results: list[dict[str, Any]] = []
+
+    if backend == "ssign" and other_files:
+        ssign_bin = find_ssign(config.ssign_path)
+        if ssign_bin is None:
+            raise FileNotFoundError(
+                "ssign binary not found; set WIN_SIGN_SSIGN_PATH, put it on PATH, "
+                "or place ssign.exe in the current directory"
+            )
+        cmd = build_ssign_cmd(ssign_bin, other_files, output_dir, backup)
+        run_env = None if dry_run else validate_ssign_env(env)
+        proc = None if dry_run else _run(cmd, run_env)
+        results.append(
+            _result(
+                file=other_files[0] if len(other_files) == 1 else "",
+                files=list(other_files),
+                backend="ssign",
+                command=cmd,
+                returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
+                stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
+                stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
+                dry_run=dry_run,
+            )
+        )
+    elif backend == "signtool":
+        signtool = find_signtool(config.signtool_path)
+        if other_files and signtool is None:
+            raise FileNotFoundError(
+                "signtool.exe not found; install the Windows SDK, or set "
+                "WIN_SIGN_SIGNTOOL_PATH"
+            )
+        for path in other_files:
+            cmd = build_signtool_sign_cmd(
+                signtool,  # type: ignore[arg-type]
+                path,
+                config.thumbprint,
+                config.timestamp_url,
+                config.digest_algorithm,
+            )
+            proc = None if dry_run else _run(cmd)
+            results.append(
+                _result(
+                    file=path,
+                    files=[path],
+                    backend="signtool",
+                    command=cmd,
+                    returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
+                    stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
+                    stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
+                    dry_run=dry_run,
+                )
+            )
+
+    for path in ps1_files:
+        cmd = build_ps1_sign_cmd(
+            path,
+            config.thumbprint,
+            config.timestamp_url,
+            config.digest_algorithm,
+        )
+        proc = None if dry_run else _run(cmd)
+        results.append(
+            _result(
+                file=path,
+                files=[path],
+                backend="powershell",
+                command=cmd,
+                returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
+                stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
+                stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
+                dry_run=dry_run,
+            )
+        )
+
+    return results
+
+
+def verify_file(
+    file_path: str | Path,
+    signtool_path: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Verify an Authenticode signature and return a structured result.
+
+    Windows uses ``signtool verify /pa /v`` when available and falls back to
+    ``Get-AuthenticodeSignature``. Linux/macOS use ``osslsigncode verify`` and
+    report ``ok: False`` with an explanatory ``error`` when it is unavailable.
+    """
+    path = str(file_path)
+
+    if _is_windows(platform_name):
+        signtool = find_signtool(signtool_path)
+        if signtool:
+            cmd = [signtool, "verify", "/pa", "/v", path]
+            proc = _run(cmd)
+            return {
+                "file": path,
+                "ok": proc.returncode == 0,
+                "method": "signtool",
+                "command": cmd,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "error": None,
+            }
+
+        script = (
+            "$sig = Get-AuthenticodeSignature -LiteralPath $args[0]; "
+            "Write-Output $sig.Status; "
+            "if ($sig.Status -eq 'Valid') { exit 0 } else { exit 1 }"
+        )
+        cmd = [
+            _powershell_shell(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+            path,
+        ]
+        proc = _run(cmd)
+        status = (proc.stdout or "").strip().splitlines()
+        status_text = status[-1].strip() if status else ""
+        return {
+            "file": path,
+            "ok": proc.returncode == 0 and status_text == "Valid",
+            "method": "powershell",
+            "command": cmd,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "status": status_text,
+            "error": None if proc.returncode == 0 else f"signature status: {status_text!r}",
+        }
+
+    osslsigncode = shutil.which("osslsigncode")
+    if not osslsigncode:
+        return {
+            "file": path,
+            "ok": False,
+            "method": "osslsigncode",
+            "command": [],
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+            "error": (
+                "osslsigncode not found on PATH; install it to verify Authenticode "
+                "signatures on this platform"
+            ),
+        }
+
+    cmd = [osslsigncode, "verify", path]
+    proc = _run(cmd)
+    return {
+        "file": path,
+        "ok": proc.returncode == 0,
+        "method": "osslsigncode",
+        "command": cmd,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+        "error": None if proc.returncode == 0 else "osslsigncode reported a failure",
+    }
