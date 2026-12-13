@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install package
-        run: python -m pip install -e .
+        run: python -m pip install .
 
       - name: Run unit tests
         run: python -B -m unittest discover -s tests -v
@@ -44,7 +44,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install package
-        run: python -m pip install -e .
+        run: python -m pip install .
 
       - name: Download ssign v0.1.12 (Linux)
         if: runner.os == 'Linux'

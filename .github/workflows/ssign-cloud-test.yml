@@ -22,7 +22,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python -m pip install -e . pyinstaller
+          python -m pip install . pyinstaller
 
       - name: Build win-sign-helper.exe
         shell: pwsh
@@ -53,7 +53,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install win-sign-helper
-        run: python -m pip install -e .
+        run: python -m pip install .
 
       - uses: actions/download-artifact@v8
         with:
