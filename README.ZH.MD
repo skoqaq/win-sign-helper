@@ -11,6 +11,7 @@ Windows Authenticode 与 GPG 发布签名辅助工具，同时支持本地 Windo
   - `ssign`：通过 [`Le-Syl21/ssign`](https://github.com/Le-Syl21/ssign) 走纯 HTTPS 调用 Certum SimplySign 云端签名，可在 Windows、Linux 与 macOS 上运行。认证凭据（`CERTUM_EMAIL`、`CERTUM_OTP`、`CERTUM_TOKEN`）严格仅通过环境变量传递，不会出现在命令行参数中。
 - **签名校验**：在 Windows 上使用 `signtool verify /pa /v`（缺失时回退到 PowerShell `Get-AuthenticodeSignature`），在 Linux/macOS 上使用 `osslsigncode verify`。
 - **发布清单与 GPG 签名**：流式生成和校验标准 `SHA256SUMS.txt` 清单，并支持 GPG 分离签名（`--armor --detach-sign`），内置 Windows 下 GnuPG `keyboxd` 异常自动 `gpgconf --kill keyboxd` 重试恢复。
+- **内容寻址签名哈希缓存**：针对多文件打包或增量发布（如 Electron 应用附带的未改动 DLL/EXE），按文件 SHA-256 与签名上下文（证书指纹、摘要算法、时间戳服务器）缓存结果；`full` 模式可直接恢复已签产物并跳过重复签名，`hash-only` 模式仅记录哈希跳过已签文件。
 - **GUI 与资源管理器右键菜单**：提供懒加载的 Tkinter 图形界面（`win-sign-helper gui`），以及仅写入当前用户注册表 `HKCU` 的右键快捷签名（`win-sign-helper context-menu install`，无需管理员权限）。
 
 ## 安装
@@ -48,6 +49,14 @@ win-sign-helper gui
 win-sign-helper context-menu install --dry-run
 win-sign-helper context-menu install
 win-sign-helper context-menu uninstall
+
+# 启用哈希缓存签名（跳过或直接恢复未改动的 DLL/EXE）
+win-sign-helper sign dist/*.exe dist/*.dll --cache-dir .sign-cache --verify
+
+# 查看、按容量裁剪或清空缓存
+win-sign-helper cache stats --cache-dir .sign-cache
+win-sign-helper cache prune --cache-dir .sign-cache --max-mb 256
+win-sign-helper cache clear --cache-dir .sign-cache
 ```
 
 ## 配置与环境变量
@@ -64,8 +73,33 @@ win-sign-helper context-menu uninstall
 | `signtool_path` | `null` | `WIN_SIGN_SIGNTOOL_PATH` | 手动指定 `signtool.exe` 路径 |
 | `ssign_path` | `null` | `WIN_SIGN_SSIGN_PATH` | 手动指定 `ssign` 可执行文件路径 |
 | `gpg_path` | `null` | `WIN_SIGN_GPG_PATH` | 手动指定 `gpg` 可执行文件路径 |
+| `cache_dir` | `null` | `WIN_SIGN_CACHE_DIR` | 签名哈希缓存目录（默认关闭，支持 `--no-cache` 单次禁用） |
+| `cache_mode` | `"full"` | `WIN_SIGN_CACHE_MODE` | 缓存模式：`full`（保存已签文件副本，未改动文件直接恢复）或 `hash-only`（仅跳过已签名文件） |
 
 > 安全说明：`CERTUM_OTP` 与 `CERTUM_TOKEN` 永远不会被写入配置文件，程序在读取 `~/.win-sign-helper.json` 时也会主动忽略这两个字段，仅从进程环境变量或单次 GUI 会话内存中读取。
+
+## GitHub Actions 增量缓存签名示例（多文件应用）
+
+对于 Clash for Windows 或 ClashModern 这类包含大量未改动依赖 DLL/EXE 的项目，可以结合 `actions/cache` 与 `WIN_SIGN_CACHE_DIR` 避免每次发布重复消耗云端签名次数：
+
+```yaml
+- name: 恢复签名哈希缓存
+  uses: actions/cache@v4
+  with:
+    path: .sign-cache
+    key: win-sign-cache-${{ runner.os }}-${{ hashFiles('dist/**/*.exe', 'dist/**/*.dll') }}
+    restore-keys: |
+      win-sign-cache-${{ runner.os }}-
+
+- name: 执行签名与校验清单生成
+  env:
+    WIN_SIGN_CACHE_DIR: .sign-cache
+    WIN_SIGN_CACHE_MODE: full
+    CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+    CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+  run: |
+    win-sign-helper sign --backend ssign dist/*.exe dist/*.dll --verify --checksums
+```
 
 ## GitHub Actions `signing` 环境配置
 

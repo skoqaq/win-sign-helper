@@ -15,11 +15,14 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from .cache import VALID_CACHE_MODES
+
 __all__ = [
     "SignConfig",
     "load_config",
     "DEFAULT_CONFIG_PATH",
     "VALID_BACKENDS",
+    "VALID_CACHE_MODES",
     "VALID_DIGEST_ALGORITHMS",
 ]
 
@@ -38,6 +41,8 @@ _ENV_OVERRIDES: dict[str, str] = {
     "WIN_SIGN_SIGNTOOL_PATH": "signtool_path",
     "WIN_SIGN_SSIGN_PATH": "ssign_path",
     "WIN_SIGN_GPG_PATH": "gpg_path",
+    "WIN_SIGN_CACHE_DIR": "cache_dir",
+    "WIN_SIGN_CACHE_MODE": "cache_mode",
 }
 
 #: Keys that must never be accepted from, or written to, the on-disk config.
@@ -56,6 +61,8 @@ class SignConfig:
     signtool_path: str | None = None
     ssign_path: str | None = None
     gpg_path: str | None = None
+    cache_dir: str | None = None
+    cache_mode: str = "full"
 
 
 def _field_names() -> set[str]:
@@ -131,3 +138,11 @@ def _validate(config: SignConfig) -> None:
             + ", ".join(repr(d) for d in VALID_DIGEST_ALGORITHMS)
         )
     config.digest_algorithm = digest
+
+    cache_mode = (config.cache_mode or "").strip().lower()
+    if cache_mode not in VALID_CACHE_MODES:
+        raise ValueError(
+            f"invalid cache_mode {config.cache_mode!r}; expected one of "
+            + ", ".join(repr(m) for m in VALID_CACHE_MODES)
+        )
+    config.cache_mode = cache_mode

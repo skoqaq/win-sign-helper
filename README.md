@@ -11,6 +11,7 @@ Windows Authenticode + GPG release signing helper supporting both local Windows 
   - `ssign`: Headless Certum SimplySign cloud signing over HTTPS via [`Le-Syl21/ssign`](https://github.com/Le-Syl21/ssign) on Windows, Linux, and macOS. Credentials (`CERTUM_EMAIL`, `CERTUM_OTP`, `CERTUM_TOKEN`) are passed strictly via environment variables, never CLI arguments.
 - **Verification**: Verifies signatures via `signtool verify /pa /v` (or PowerShell `Get-AuthenticodeSignature`) on Windows and `osslsigncode verify` on Linux/macOS.
 - **Release bundling**: Generates standard `SHA256SUMS.txt` manifests and GPG detached signatures (`--armor --detach-sign`), with automatic Windows `keyboxd` recovery retry.
+- **Content-addressed signing cache**: Avoids re-signing unchanged binaries across incremental builds (`full` mode restores cached signed blobs by unsigned SHA-256 and skips already-signed files; `hash-only` mode skips already-signed files without storing blobs).
 - **GUI & Explorer Context Menu**: Optional Tkinter GUI (`win-sign-helper gui`) and HKCU-scoped right-click signing (`win-sign-helper context-menu install`).
 
 ## Installation
@@ -38,6 +39,37 @@ win-sign-helper bundle dist/app.exe --out SHA256SUMS.txt --gpg-sign
 
 # Launch minimal GUI
 win-sign-helper gui
+
+# Sign with a local/CI hash cache to skip unchanged DLLs/EXEs
+win-sign-helper sign dist/*.exe dist/*.dll --cache-dir .sign-cache --verify
+
+# Inspect, prune, or clear the signing cache
+win-sign-helper cache stats --cache-dir .sign-cache
+win-sign-helper cache prune --cache-dir .sign-cache --max-mb 256
+win-sign-helper cache clear --cache-dir .sign-cache
+```
+
+## Multi-File Signing Cache (GitHub Actions Example)
+
+For Electron / desktop apps (such as Clash for Windows or ClashModern) that ship many unchanged helper DLLs/EXEs across releases, enable `WIN_SIGN_CACHE_DIR` with `actions/cache`:
+
+```yaml
+- name: Restore signing hash cache
+  uses: actions/cache@v4
+  with:
+    path: .sign-cache
+    key: win-sign-cache-${{ runner.os }}-${{ hashFiles('dist/**/*.exe', 'dist/**/*.dll') }}
+    restore-keys: |
+      win-sign-cache-${{ runner.os }}-
+
+- name: Sign release binaries
+  env:
+    WIN_SIGN_CACHE_DIR: .sign-cache
+    WIN_SIGN_CACHE_MODE: full
+    CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+    CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+  run: |
+    win-sign-helper sign --backend ssign dist/*.exe dist/*.dll --verify --checksums
 ```
 
 ## GitHub Actions `signing` Environment Setup

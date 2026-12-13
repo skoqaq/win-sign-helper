@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .cache import SignCache, _atomic_copy, make_context_key
+from .checksum import sha256_file
 from .config import SignConfig
 
 __all__ = [
@@ -314,6 +316,9 @@ def sign_files(
     backup: bool = False,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    cache_dir: str | Path | None = None,
+    cache_mode: str | None = None,
+    use_cache: bool = True,
 ) -> list[dict[str, Any]]:
     """Sign ``files`` using the configured backend.
 
@@ -321,16 +326,72 @@ def sign_files(
     ``signtool`` one invocation per file, or a single batched ``ssign``
     invocation for all of them.
 
+    When a signing hash cache is enabled (via ``cache_dir`` or
+    ``config.cache_dir``), files whose signed or unsigned SHA-256 matches an
+    existing cache entry for the current certificate/digest/timestamp context
+    are skipped or restored instead of calling the signing backend.
+
     With ``dry_run=True`` nothing is executed: the commands are built and
-    returned with ``returncode`` 0 and empty output.
+    returned with ``returncode`` 0 and empty output, and the cache is not
+    mutated.
     """
     backend = resolve_backend(config.backend, config.signtool_path, config.ssign_path)
     paths = [str(f) for f in files]
 
-    ps1_files = [p for p in paths if Path(p).suffix.lower() == ".ps1"]
-    other_files = [p for p in paths if Path(p).suffix.lower() != ".ps1"]
-
     results: list[dict[str, Any]] = []
+    effective_cache_dir = (cache_dir if cache_dir is not None else config.cache_dir) if use_cache else None
+    effective_cache_mode = cache_mode if cache_mode is not None else config.cache_mode
+
+    cache: SignCache | None = None
+    ctx_key = ""
+    pre_hashes: dict[str, str] = {}
+    to_sign: list[str] = []
+
+    if effective_cache_dir:
+        cache = SignCache(effective_cache_dir, mode=effective_cache_mode)
+        ctx_key = make_context_key(
+            config.thumbprint,
+            config.digest_algorithm,
+            config.timestamp_url,
+        )
+        for path in paths:
+            src = Path(path)
+            if not src.is_file():
+                to_sign.append(path)
+                continue
+            pre_hashes[path] = sha256_file(src)
+            hit = cache.lookup(src, ctx_key)
+            if hit is None:
+                to_sign.append(path)
+                continue
+
+            if not dry_run:
+                dest = (Path(output_dir) / src.name) if output_dir else src
+                if hit.kind == "restored":
+                    cache.restore(hit, dest)
+                elif hit.kind == "already_signed" and output_dir:
+                    if src.resolve() != dest.resolve():
+                        _atomic_copy(src, dest)
+
+            entry_res = _result(
+                file=path,
+                files=[path],
+                backend="cache",
+                command=[],
+                returncode=0,
+                stdout=f"cache hit ({hit.kind}): {hit.signed_sha256[:12]}",
+                stderr="",
+                dry_run=dry_run,
+            )
+            entry_res["cached"] = hit.kind
+            results.append(entry_res)
+    else:
+        to_sign = paths
+
+    ps1_files = [p for p in to_sign if Path(p).suffix.lower() == ".ps1"]
+    other_files = [p for p in to_sign if Path(p).suffix.lower() != ".ps1"]
+
+    backend_results: list[dict[str, Any]] = []
 
     if backend == "ssign" and other_files:
         ssign_bin = find_ssign(config.ssign_path)
@@ -342,7 +403,7 @@ def sign_files(
         cmd = build_ssign_cmd(ssign_bin, other_files, output_dir, backup)
         run_env = None if dry_run else validate_ssign_env(env)
         proc = None if dry_run else _run(cmd, run_env)
-        results.append(
+        backend_results.append(
             _result(
                 file=other_files[0] if len(other_files) == 1 else "",
                 files=list(other_files),
@@ -370,7 +431,7 @@ def sign_files(
                 config.digest_algorithm,
             )
             proc = None if dry_run else _run(cmd)
-            results.append(
+            backend_results.append(
                 _result(
                     file=path,
                     files=[path],
@@ -391,7 +452,7 @@ def sign_files(
             config.digest_algorithm,
         )
         proc = None if dry_run else _run(cmd)
-        results.append(
+        backend_results.append(
             _result(
                 file=path,
                 files=[path],
@@ -404,6 +465,31 @@ def sign_files(
             )
         )
 
+    if cache is not None and not dry_run:
+        for res in backend_results:
+            if res["returncode"] != 0:
+                continue
+            for path in res["files"]:
+                unsigned_sha = pre_hashes.get(path)
+                if not unsigned_sha:
+                    continue
+                signed_path = (
+                    (Path(output_dir) / Path(path).name)
+                    if (res["backend"] == "ssign" and output_dir)
+                    else Path(path)
+                )
+                if signed_path.is_file():
+                    cache.record(
+                        unsigned_sha,
+                        signed_path,
+                        ctx_key,
+                        thumbprint=config.thumbprint,
+                        digest_algorithm=config.digest_algorithm,
+                        timestamp_url=config.timestamp_url,
+                        backend=res["backend"],
+                    )
+
+    results.extend(backend_results)
     return results
 
 

@@ -10,6 +10,7 @@ import sys
 from typing import Any, Sequence
 
 from . import __version__, context_menu
+from .cache import SignCache, VALID_CACHE_MODES
 from .checksum import verify_sha256sums, write_sha256sums
 from .config import DEFAULT_CONFIG_PATH, VALID_BACKENDS, VALID_DIGEST_ALGORITHMS, load_config
 from .gpg_sign import find_gpg, gpg_detach_sign, gpg_verify
@@ -63,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("--checksums-out", default=DEFAULT_CHECKSUMS_OUT)
     sign.add_argument("--gpg-sign", action="store_true", help="Create detached GPG signatures")
     sign.add_argument("--gpg-key", default=None)
+    sign.add_argument("--cache-dir", default=None, help="Directory for signing hash cache")
+    sign.add_argument("--cache-mode", choices=VALID_CACHE_MODES, default=None)
+    sign.add_argument("--no-cache", action="store_true", help="Disable signing hash cache for this run")
     sign.add_argument("--dry-run", action="store_true", help="Build commands without running them")
     sign.add_argument("--json", action="store_true", dest="as_json")
 
@@ -100,6 +104,23 @@ def build_parser() -> argparse.ArgumentParser:
     menu_uninstall.add_argument("--dry-run", action="store_true")
     menu_uninstall.add_argument("--json", action="store_true", dest="as_json")
 
+    # -- cache ---------------------------------------------------------
+    cache_cmd = subparsers.add_parser("cache", help="Inspect or maintain the signing hash cache")
+    cache_actions = cache_cmd.add_subparsers(dest="action", required=True)
+
+    cache_stats = cache_actions.add_parser("stats", help="Show cache statistics")
+    cache_stats.add_argument("--cache-dir", default=None)
+    cache_stats.add_argument("--json", action="store_true", dest="as_json")
+
+    cache_prune = cache_actions.add_parser("prune", help="Evict oldest cached blobs above size limit")
+    cache_prune.add_argument("--cache-dir", default=None)
+    cache_prune.add_argument("--max-mb", type=float, required=True, help="Maximum blob storage in MiB")
+    cache_prune.add_argument("--json", action="store_true", dest="as_json")
+
+    cache_clear = cache_actions.add_parser("clear", help="Remove all cached blobs and index entries")
+    cache_clear.add_argument("--cache-dir", default=None)
+    cache_clear.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
 
 
@@ -114,6 +135,10 @@ def _apply_overrides(config: Any, args: argparse.Namespace) -> None:
         config.digest_algorithm = args.digest
     if getattr(args, "gpg_key", None) is not None:
         config.gpg_key = args.gpg_key
+    if getattr(args, "cache_dir", None) is not None:
+        config.cache_dir = args.cache_dir
+    if getattr(args, "cache_mode", None) is not None:
+        config.cache_mode = args.cache_mode
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
@@ -140,6 +165,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         backup=args.backup,
         dry_run=args.dry_run,
+        use_cache=not args.no_cache,
     )
     summary["results"] = results
 
@@ -189,7 +215,10 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     else:
         for res in results:
             label = res["file"] or ", ".join(res["files"])
-            print(f"[{res['backend']}] {label}: exit {res['returncode']}")
+            if res.get("cached"):
+                print(f"[cache:{res['cached']}] {label}: skipped (hit)")
+            else:
+                print(f"[{res['backend']}] {label}: exit {res['returncode']}")
             if res.get("stdout"):
                 print(res["stdout"])
             if res.get("stderr"):
@@ -345,6 +374,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "timestamp_url": config.timestamp_url,
             "digest_algorithm": config.digest_algorithm,
             "thumbprint_set": bool(config.thumbprint),
+            "cache_dir": config.cache_dir,
+            "cache_mode": config.cache_mode,
         },
         "credentials": {
             "CERTUM_EMAIL_set": bool(os.environ.get("CERTUM_EMAIL", "").strip()),
@@ -361,6 +392,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         for name, path in report["tools"].items():
             print(f"{name}: {path or 'not found'}")
         print(f"config: {report['config']['path']} (exists: {report['config']['exists']})")
+        print(
+            f"cache_dir: {report['config']['cache_dir'] or 'disabled'} "
+            f"(mode: {report['config']['cache_mode']})"
+        )
         for name, present in report["credentials"].items():
             print(f"{name}: {present}")
 
@@ -396,6 +431,32 @@ def _cmd_context_menu(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cache(args: argparse.Namespace) -> int:
+    config = load_config()
+    if getattr(args, "cache_dir", None) is not None:
+        config.cache_dir = args.cache_dir
+    if not config.cache_dir:
+        raise ValueError("cache directory not configured; pass --cache-dir or set WIN_SIGN_CACHE_DIR")
+
+    cache = SignCache(config.cache_dir, mode=config.cache_mode)
+    if args.action == "stats":
+        result = cache.stats()
+    elif args.action == "prune":
+        if args.max_mb < 0:
+            raise ValueError("--max-mb must be >= 0")
+        result = cache.prune(int(args.max_mb * 1024 * 1024))
+    else:
+        result = cache.clear()
+
+    payload = {"command": "cache", "action": args.action, **result}
+    if args.as_json:
+        _print_json(payload)
+    else:
+        for key, value in result.items():
+            print(f"{key}: {value}")
+    return 0
+
+
 _HANDLERS = {
     "sign": _cmd_sign,
     "verify": _cmd_verify,
@@ -403,6 +464,7 @@ _HANDLERS = {
     "doctor": _cmd_doctor,
     "gui": _cmd_gui,
     "context-menu": _cmd_context_menu,
+    "cache": _cmd_cache,
 }
 
 
