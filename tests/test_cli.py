@@ -224,6 +224,16 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("platform:", out)
 
+    def test_version_flag_outputs_package_version(self):
+        from win_sign_helper import __version__
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"win-sign-helper {__version__}")
+
 
 class ContextMenuTests(unittest.TestCase):
     def test_install_dry_run_json(self):
