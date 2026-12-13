@@ -1,5 +1,7 @@
 # win-sign-helper
 
+English | [简体中文](README.ZH.MD)
+
 Windows Authenticode + GPG release signing helper supporting both local Windows SDK `signtool.exe` (SimplySign Desktop / local certs) and headless [`Le-Syl21/ssign`](https://github.com/Le-Syl21/ssign) Certum SimplySign cloud signing, with `SHA256SUMS.txt` + GPG detached `.asc` bundling, a minimal Tkinter GUI, and Windows Explorer HKCU context menu integration.
 
 ## Features
