@@ -1,0 +1,422 @@
+"""Command-line interface for win-sign-helper."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from typing import Any, Sequence
+
+from . import context_menu
+from .checksum import verify_sha256sums, write_sha256sums
+from .config import DEFAULT_CONFIG_PATH, VALID_BACKENDS, VALID_DIGEST_ALGORITHMS, load_config
+from .gpg_sign import find_gpg, gpg_detach_sign, gpg_verify
+from .signer import find_signtool, find_ssign, sign_files, verify_file
+
+__all__ = ["build_parser", "main"]
+
+DEFAULT_CHECKSUMS_OUT = "SHA256SUMS.txt"
+
+
+def _configure_streams() -> None:
+    """Force UTF-8 on stdout/stderr where the stream supports it."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            continue
+
+
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="win-sign-helper",
+        description="Windows Authenticode and GPG release signing helper.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # -- sign ----------------------------------------------------------
+    sign = subparsers.add_parser("sign", help="Sign files with Authenticode")
+    sign.add_argument("files", nargs="+", help="Files to sign")
+    sign.add_argument("--backend", choices=VALID_BACKENDS, default=None)
+    sign.add_argument("--thumbprint", default=None, help="Certificate SHA-1 thumbprint")
+    sign.add_argument("--timestamp-url", default=None, help="RFC 3161 timestamp server")
+    sign.add_argument("--digest", choices=VALID_DIGEST_ALGORITHMS, default=None)
+    sign.add_argument("--output-dir", default=None)
+    sign.add_argument("--backup", action="store_true")
+    sign.add_argument("--verify", action="store_true", help="Verify after signing")
+    sign.add_argument("--checksums", action="store_true", help="Write a SHA256SUMS manifest")
+    sign.add_argument("--checksums-out", default=DEFAULT_CHECKSUMS_OUT)
+    sign.add_argument("--gpg-sign", action="store_true", help="Create detached GPG signatures")
+    sign.add_argument("--gpg-key", default=None)
+    sign.add_argument("--dry-run", action="store_true", help="Build commands without running them")
+    sign.add_argument("--json", action="store_true", dest="as_json")
+
+    # -- verify --------------------------------------------------------
+    verify = subparsers.add_parser("verify", help="Verify signatures and manifests")
+    verify.add_argument("files", nargs="*", help="Files to verify with Authenticode")
+    verify.add_argument("--checksums", default=None, metavar="PATH", help="SHA256SUMS.txt to check")
+    verify.add_argument("--gpg-sig", default=None, metavar="PATH", help="Detached signature to check")
+    verify.add_argument("--json", action="store_true", dest="as_json")
+
+    # -- bundle --------------------------------------------------------
+    bundle = subparsers.add_parser("bundle", help="Write SHA256SUMS.txt for a release")
+    bundle.add_argument("files", nargs="+")
+    bundle.add_argument("--out", default=DEFAULT_CHECKSUMS_OUT)
+    bundle.add_argument("--gpg-sign", action="store_true")
+    bundle.add_argument("--gpg-key", default=None)
+    bundle.add_argument("--json", action="store_true", dest="as_json")
+
+    # -- doctor --------------------------------------------------------
+    doctor = subparsers.add_parser("doctor", help="Report detected tooling and configuration")
+    doctor.add_argument("--json", action="store_true", dest="as_json")
+
+    # -- gui -----------------------------------------------------------
+    gui = subparsers.add_parser("gui", help="Open the Tk front-end")
+    gui.add_argument("files", nargs="*", help="Files to pre-load into the list")
+
+    # -- context-menu --------------------------------------------------
+    menu = subparsers.add_parser("context-menu", help="Manage the Explorer context menu")
+    menu_actions = menu.add_subparsers(dest="action", required=True)
+    menu_install = menu_actions.add_parser("install", help="Register the context menu")
+    menu_install.add_argument("--thumbprint", default=None)
+    menu_install.add_argument("--dry-run", action="store_true")
+    menu_install.add_argument("--json", action="store_true", dest="as_json")
+    menu_uninstall = menu_actions.add_parser("uninstall", help="Remove the context menu")
+    menu_uninstall.add_argument("--dry-run", action="store_true")
+    menu_uninstall.add_argument("--json", action="store_true", dest="as_json")
+
+    return parser
+
+
+def _apply_overrides(config: Any, args: argparse.Namespace) -> None:
+    if getattr(args, "backend", None) is not None:
+        config.backend = args.backend
+    if getattr(args, "thumbprint", None) is not None:
+        config.thumbprint = args.thumbprint
+    if getattr(args, "timestamp_url", None) is not None:
+        config.timestamp_url = args.timestamp_url
+    if getattr(args, "digest", None) is not None:
+        config.digest_algorithm = args.digest
+    if getattr(args, "gpg_key", None) is not None:
+        config.gpg_key = args.gpg_key
+
+
+def _cmd_sign(args: argparse.Namespace) -> int:
+    config = load_config()
+    _apply_overrides(config, args)
+
+    files = [str(f) for f in args.files]
+    summary: dict[str, Any] = {
+        "command": "sign",
+        "files": files,
+        "backend": config.backend,
+        "dry_run": bool(args.dry_run),
+        "results": [],
+        "verify": [],
+        "checksums": None,
+        "gpg": [],
+        "errors": [],
+        "ok": True,
+    }
+
+    results = sign_files(
+        files,
+        config,
+        output_dir=args.output_dir,
+        backup=args.backup,
+        dry_run=args.dry_run,
+    )
+    summary["results"] = results
+
+    for res in results:
+        if res["returncode"] != 0:
+            summary["ok"] = False
+            summary["errors"].append(
+                f"signing failed for {res['file'] or ', '.join(res['files'])}: "
+                f"exit {res['returncode']}"
+            )
+
+    if args.verify and not args.dry_run:
+        for path in files:
+            try:
+                ver = verify_file(path, config.signtool_path)
+            except Exception as exc:  # noqa: BLE001 - reported, not raised
+                summary["ok"] = False
+                summary["errors"].append(f"verify failed for {path}: {exc}")
+                continue
+            summary["verify"].append(ver)
+            if not ver.get("ok"):
+                summary["ok"] = False
+                summary["errors"].append(f"signature verification failed for {path}")
+
+    if args.checksums and not args.dry_run:
+        try:
+            manifest = write_sha256sums(files, args.checksums_out)
+        except OSError as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"checksum generation failed: {exc}")
+        else:
+            summary["checksums"] = {"path": str(manifest)}
+
+    if args.gpg_sign and not args.dry_run:
+        targets = [args.checksums_out] if args.checksums else files
+        for target in targets:
+            try:
+                sig = gpg_detach_sign(target, key_id=config.gpg_key, gpg_path=config.gpg_path)
+            except Exception as exc:  # noqa: BLE001 - reported, not raised
+                summary["ok"] = False
+                summary["errors"].append(f"gpg signing failed for {target}: {exc}")
+                continue
+            summary["gpg"].append({"file": str(target), "signature": str(sig)})
+
+    if args.as_json:
+        _print_json(summary)
+    else:
+        for res in results:
+            label = res["file"] or ", ".join(res["files"])
+            print(f"[{res['backend']}] {label}: exit {res['returncode']}")
+            if res.get("stdout"):
+                print(res["stdout"])
+            if res.get("stderr"):
+                print(res["stderr"], file=sys.stderr)
+        for ver in summary["verify"]:
+            print(f"verify {ver['file']}: {'ok' if ver.get('ok') else 'FAILED'}")
+        if summary["checksums"]:
+            print(f"wrote {summary['checksums']['path']}")
+        for entry in summary["gpg"]:
+            print(f"wrote {entry['signature']}")
+        for message in summary["errors"]:
+            print(f"error: {message}", file=sys.stderr)
+
+    return 0 if summary["ok"] else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    if not args.files and not args.checksums and not args.gpg_sig:
+        print("error: nothing to verify", file=sys.stderr)
+        return 1
+
+    config = load_config()
+    summary: dict[str, Any] = {
+        "command": "verify",
+        "files": [str(f) for f in args.files],
+        "signatures": [],
+        "checksums": None,
+        "gpg": None,
+        "ok": True,
+    }
+
+    for path in args.files:
+        try:
+            res = verify_file(path, config.signtool_path)
+        except Exception as exc:  # noqa: BLE001
+            summary["ok"] = False
+            summary["signatures"].append({"file": str(path), "ok": False, "error": str(exc)})
+            continue
+        summary["signatures"].append(res)
+        if not res.get("ok"):
+            summary["ok"] = False
+
+    if args.checksums:
+        try:
+            all_ok, entries = verify_sha256sums(args.checksums)
+        except OSError as exc:
+            summary["ok"] = False
+            summary["checksums"] = {"path": str(args.checksums), "ok": False, "error": str(exc)}
+        else:
+            summary["ok"] = summary["ok"] and all_ok
+            summary["checksums"] = {
+                "path": str(args.checksums),
+                "ok": all_ok,
+                "entries": entries,
+            }
+
+    if args.gpg_sig:
+        try:
+            res = gpg_verify(args.gpg_sig, gpg_path=config.gpg_path)
+        except Exception as exc:  # noqa: BLE001
+            summary["ok"] = False
+            summary["gpg"] = {"signature": str(args.gpg_sig), "ok": False, "error": str(exc)}
+        else:
+            summary["gpg"] = {"signature": str(args.gpg_sig), **res}
+            if not res.get("ok"):
+                summary["ok"] = False
+
+    if args.as_json:
+        _print_json(summary)
+    else:
+        for res in summary["signatures"]:
+            print(f"verify {res['file']}: {'ok' if res.get('ok') else 'FAILED'}")
+        if summary["checksums"]:
+            print(
+                f"checksums {summary['checksums']['path']}: "
+                f"{'ok' if summary['checksums'].get('ok') else 'FAILED'}"
+            )
+        if summary["gpg"]:
+            print(
+                f"gpg {summary['gpg']['signature']}: "
+                f"{'ok' if summary['gpg'].get('ok') else 'FAILED'}"
+            )
+
+    return 0 if summary["ok"] else 1
+
+
+def _cmd_bundle(args: argparse.Namespace) -> int:
+    config = load_config()
+    if args.gpg_key is not None:
+        config.gpg_key = args.gpg_key
+
+    files = [str(f) for f in args.files]
+    summary: dict[str, Any] = {
+        "command": "bundle",
+        "files": files,
+        "manifest": None,
+        "signature": None,
+        "errors": [],
+        "ok": True,
+    }
+
+    try:
+        manifest = write_sha256sums(files, args.out)
+    except OSError as exc:
+        summary["ok"] = False
+        summary["errors"].append(f"checksum generation failed: {exc}")
+        if args.as_json:
+            _print_json(summary)
+        else:
+            for message in summary["errors"]:
+                print(f"error: {message}", file=sys.stderr)
+        return 1
+
+    summary["manifest"] = str(manifest)
+
+    if args.gpg_sign:
+        try:
+            sig = gpg_detach_sign(manifest, key_id=config.gpg_key, gpg_path=config.gpg_path)
+        except Exception as exc:  # noqa: BLE001
+            summary["ok"] = False
+            summary["errors"].append(f"gpg signing failed: {exc}")
+        else:
+            summary["signature"] = str(sig)
+
+    if args.as_json:
+        _print_json(summary)
+    else:
+        print(f"wrote {summary['manifest']}")
+        if summary["signature"]:
+            print(f"wrote {summary['signature']}")
+        for message in summary["errors"]:
+            print(f"error: {message}", file=sys.stderr)
+
+    return 0 if summary["ok"] else 1
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    config = load_config()
+    report: dict[str, Any] = {
+        "command": "doctor",
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "tools": {
+            "signtool": find_signtool(config.signtool_path),
+            "ssign": find_ssign(config.ssign_path),
+            "gpg": find_gpg(config.gpg_path),
+            "osslsigncode": shutil.which("osslsigncode"),
+        },
+        "config": {
+            "path": str(DEFAULT_CONFIG_PATH),
+            "exists": DEFAULT_CONFIG_PATH.exists(),
+            "backend": config.backend,
+            "timestamp_url": config.timestamp_url,
+            "digest_algorithm": config.digest_algorithm,
+            "thumbprint_set": bool(config.thumbprint),
+        },
+        "credentials": {
+            "CERTUM_EMAIL_set": bool(os.environ.get("CERTUM_EMAIL", "").strip()),
+            "CERTUM_OTP_set": bool(os.environ.get("CERTUM_OTP", "").strip()),
+            "CERTUM_TOKEN_set": bool(os.environ.get("CERTUM_TOKEN", "").strip()),
+        },
+    }
+
+    if args.as_json:
+        _print_json(report)
+    else:
+        print(f"platform: {report['platform']}")
+        print(f"python: {report['python']}")
+        for name, path in report["tools"].items():
+            print(f"{name}: {path or 'not found'}")
+        print(f"config: {report['config']['path']} (exists: {report['config']['exists']})")
+        for name, present in report["credentials"].items():
+            print(f"{name}: {present}")
+
+    return 0
+
+
+def _cmd_gui(args: argparse.Namespace) -> int:
+    from .gui import launch_gui
+
+    return launch_gui(args.files)
+
+
+def _cmd_context_menu(args: argparse.Namespace) -> int:
+    if args.action == "install":
+        result = context_menu.install_context_menu(
+            thumbprint=args.thumbprint,
+            dry_run=args.dry_run,
+        )
+    else:
+        result = context_menu.uninstall_context_menu(dry_run=args.dry_run)
+
+    if args.as_json:
+        _print_json(result)
+    else:
+        for key in ("key", "command_key", "label", "command"):
+            if key in result:
+                print(f"{key}: {result[key]}")
+        if args.action == "install":
+            print(f"installed: {result['installed']} (dry_run: {result['dry_run']})")
+        else:
+            print(f"uninstalled: {result['uninstalled']} (dry_run: {result['dry_run']})")
+
+    return 0
+
+
+_HANDLERS = {
+    "sign": _cmd_sign,
+    "verify": _cmd_verify,
+    "bundle": _cmd_bundle,
+    "doctor": _cmd_doctor,
+    "gui": _cmd_gui,
+    "context-menu": _cmd_context_menu,
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point; returns a process exit code."""
+    _configure_streams()
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    handler = _HANDLERS.get(args.command)
+    if handler is None:  # pragma: no cover - argparse enforces the choices
+        parser.error(f"unknown command: {args.command}")
+        return 2
+
+    try:
+        return handler(args)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
