@@ -1,0 +1,129 @@
+name: SimplySign (ssign) Cloud Signing Test & Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package and PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install -e . pyinstaller
+
+      - name: Build win-sign-helper.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          from win_sign_helper.cli import main
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          '@ | Set-Content -Path pyinstaller_entry.py -Encoding utf8NoBOM
+          pyinstaller --onefile --name win-sign-helper --collect-submodules win_sign_helper --hidden-import tkinter pyinstaller_entry.py
+          .\dist\win-sign-helper.exe doctor --json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-sign-helper-unsigned
+          path: dist/win-sign-helper.exe
+
+  ssign-sign:
+    needs: build
+    runs-on: windows-latest
+    environment: signing
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install win-sign-helper
+        run: python -m pip install -e .
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: win-sign-helper-unsigned
+          path: dist
+
+      - name: Download ssign v0.1.12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path tools\ssign | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.12/ssign-windows-x86_64.zip" -OutFile tools\ssign.zip
+          Expand-Archive -Path tools\ssign.zip -DestinationPath tools\ssign -Force
+          $ssignBin = Get-ChildItem -Path tools\ssign -Recurse -Filter "ssign.exe" | Select-Object -First 1
+          if (-not $ssignBin) { throw "ssign.exe not found in archive" }
+          $ssignBin.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Sign and verify with Certum SimplySign (ssign)
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ssign --version
+
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_EMAIL) -or [string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
+            Write-Output "::notice::CERTUM_EMAIL or CERTUM_OTP is not configured in the 'signing' environment. Skipping live cloud signing; configure both secrets in Settings -> Environments -> signing to run end-to-end cloud signing."
+            win-sign-helper sign --backend ssign --dry-run --json dist\win-sign-helper.exe
+            exit 0
+          }
+
+          win-sign-helper sign --backend ssign --verify --checksums --checksums-out dist\SHA256SUMS.txt dist\win-sign-helper.exe
+          $sig = Get-AuthenticodeSignature -LiteralPath dist\win-sign-helper.exe
+          Write-Output "Authenticode Status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') {
+            throw "Expected Valid Authenticode signature, got $($sig.Status)"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-sign-helper-signed
+          path: |
+            dist/win-sign-helper.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && success()
+    needs: ssign-sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: win-sign-helper-signed
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f dist/SHA256SUMS.txt ]; then
+            echo "Signed bundle missing (configure CERTUM_EMAIL and CERTUM_OTP in 'signing' environment)." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/win-sign-helper.exe dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

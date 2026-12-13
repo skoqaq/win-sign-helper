@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: python -m pip install -e .
+
+      - name: Run unit tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Run doctor check
+        run: win-sign-helper doctor --json
+
+  ssign-smoke-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: python -m pip install -e .
+
+      - name: Download ssign v0.1.12 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools/ssign
+          curl -fsSL -o tools/ssign.tar.gz "https://github.com/Le-Syl21/ssign/releases/download/v0.1.12/ssign-linux-x86_64.tar.gz"
+          tar -xzf tools/ssign.tar.gz -C tools/ssign
+          SSIGN_BIN="$(find tools/ssign -type f -name 'ssign' | head -n 1)"
+          chmod +x "$SSIGN_BIN"
+          echo "$(cd "$(dirname "$SSIGN_BIN")" && pwd)" >> "$GITHUB_PATH"
+
+      - name: Download ssign v0.1.12 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path tools\ssign | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.12/ssign-windows-x86_64.zip" -OutFile tools\ssign.zip
+          Expand-Archive -Path tools\ssign.zip -DestinationPath tools\ssign -Force
+          $ssignBin = Get-ChildItem -Path tools\ssign -Recurse -Filter "ssign.exe" | Select-Object -First 1
+          if (-not $ssignBin) { throw "ssign.exe not found in archive" }
+          $ssignBin.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify ssign CLI and win-sign-helper integration
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          ssign --version
+          ssign --help
+          python -c "import json, subprocess, sys; d = json.loads(subprocess.check_output(['win-sign-helper', 'doctor', '--json'], text=True)); print(d); assert d['tools']['ssign'], 'ssign not detected'"
+          python -c "from pathlib import Path; Path('dummy.exe').write_bytes(b'MZ' + b'\x00' * 64)"
+          win-sign-helper sign --backend ssign --dry-run --json dummy.exe
+          win-sign-helper bundle dummy.exe --out SHA256SUMS.txt --json
+          win-sign-helper verify --checksums SHA256SUMS.txt --json
+
+      - name: Build and smoke-test Windows standalone executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install pyinstaller
+          @'
+          from win_sign_helper.cli import main
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          '@ | Set-Content -Path pyinstaller_entry.py -Encoding utf8NoBOM
+          pyinstaller --onefile --name win-sign-helper --collect-submodules win_sign_helper --hidden-import tkinter pyinstaller_entry.py
+          .\dist\win-sign-helper.exe doctor --json
