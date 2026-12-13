@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "win-sign-helper"
+version = "0.1.0"
+description = "Windows Authenticode (signtool / Certum SimplySign ssign) & GPG release signing helper"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "sakocat" }]
+dependencies = []
+
+[project.scripts]
+win-sign-helper = "win_sign_helper.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["win_sign_helper*"]
