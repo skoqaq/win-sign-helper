@@ -9,7 +9,7 @@ import shutil
 import sys
 from typing import Any, Sequence
 
-from . import context_menu
+from . import __version__, context_menu
 from .checksum import verify_sha256sums, write_sha256sums
 from .config import DEFAULT_CONFIG_PATH, VALID_BACKENDS, VALID_DIGEST_ALGORITHMS, load_config
 from .gpg_sign import find_gpg, gpg_detach_sign, gpg_verify
@@ -40,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="win-sign-helper",
         description="Windows Authenticode and GPG release signing helper.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

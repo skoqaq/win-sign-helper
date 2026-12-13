@@ -16,7 +16,7 @@ Windows Authenticode + GPG release signing helper supporting both local Windows 
 ## Installation
 
 ```bash
-pip install -e .
+pip install .
 ```
 
 ## Quick Start
