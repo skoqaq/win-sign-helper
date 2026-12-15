@@ -415,6 +415,95 @@ class CliCacheTests(unittest.TestCase):
             self.assertIn("cleared: True", buf.getvalue())
             self.assertFalse((cache_dir / "index.json").exists())
 
+    def test_cli_sign_output_dir_verifies_and_hashes_signed_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "in"
+            out_dir = root / "out"
+            cache_dir = root / "cache"
+            src_dir.mkdir()
+
+            f_hit = src_dir / "helper.dll"
+            f_miss = src_dir / "clash.exe"
+            f_hit.write_bytes(b"helper-unsigned")
+            f_miss.write_bytes(b"clash-unsigned")
+
+            cfg = SignConfig(
+                backend="ssign",
+                thumbprint="TH123",
+                ssign_path="/usr/local/bin/ssign",
+                cache_dir=str(cache_dir),
+                cache_mode="full",
+            )
+            cache = SignCache(cache_dir, mode="full")
+            ctx = make_context_key(cfg.thumbprint, cfg.digest_algorithm, cfg.timestamp_url)
+            u_sha = sha256_file(f_hit)
+            tmp_signed = root / "helper.signed.dll"
+            tmp_signed.write_bytes(b"helper-signed-from-cache")
+            cache.record(
+                u_sha,
+                tmp_signed,
+                ctx,
+                thumbprint=cfg.thumbprint,
+                digest_algorithm=cfg.digest_algorithm,
+                timestamp_url=cfg.timestamp_url,
+                backend="ssign",
+            )
+
+            def fake_run(cmd, env=None):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for arg in cmd[1:]:
+                    if arg in (str(out_dir), "-o", "--backup"):
+                        continue
+                    src = Path(arg)
+                    (out_dir / src.name).write_bytes(src.read_bytes() + b"-ssigned")
+                return _completed(cmd, 0)
+
+            verified_paths: list[str] = []
+
+            def fake_verify(path, signtool_path=None):
+                verified_paths.append(str(path))
+                return {"file": str(path), "ok": True, "method": "mock"}
+
+            manifest = out_dir / "SHA256SUMS.txt"
+            buf = io.StringIO()
+            with (
+                mock.patch.object(cli, "load_config", return_value=cfg),
+                mock.patch("win_sign_helper.signer.find_ssign", return_value="/usr/local/bin/ssign"),
+                mock.patch("win_sign_helper.signer._run", side_effect=fake_run),
+                mock.patch.object(cli, "verify_file", side_effect=fake_verify),
+                mock.patch.dict(os.environ, {"CERTUM_EMAIL": "a@b.c", "CERTUM_TOKEN": "123456"}, clear=True),
+                redirect_stdout(buf),
+            ):
+                rc = cli.main(
+                    [
+                        "sign",
+                        str(f_hit),
+                        str(f_miss),
+                        "--backend",
+                        "ssign",
+                        "--output-dir",
+                        str(out_dir),
+                        "--verify",
+                        "--checksums",
+                        "--checksums-out",
+                        str(manifest),
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(
+                verified_paths,
+                [str(out_dir / "helper.dll"), str(out_dir / "clash.exe")],
+            )
+            sums_text = manifest.read_text(encoding="utf-8")
+            self.assertIn(sha256_file(out_dir / "helper.dll"), sums_text)
+            self.assertIn(sha256_file(out_dir / "clash.exe"), sums_text)
+            self.assertNotIn(sha256_file(f_miss), sums_text)
+
 
 if __name__ == "__main__":
     unittest.main()
