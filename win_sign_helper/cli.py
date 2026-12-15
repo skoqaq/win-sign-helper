@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__, context_menu
@@ -177,8 +178,21 @@ def _cmd_sign(args: argparse.Namespace) -> int:
                 f"exit {res['returncode']}"
             )
 
+    effective_files = list(files)
+    if args.output_dir and not args.dry_run:
+        out_dir = Path(args.output_dir)
+        output_mapped: set[str] = set()
+        for res in results:
+            if res.get("backend") in ("ssign", "cache") and res.get("returncode") == 0:
+                for path in res.get("files", []):
+                    output_mapped.add(str(path))
+        effective_files = [
+            str(out_dir / Path(path).name) if path in output_mapped else path
+            for path in files
+        ]
+
     if args.verify and not args.dry_run:
-        for path in files:
+        for path in effective_files:
             try:
                 ver = verify_file(path, config.signtool_path)
             except Exception as exc:  # noqa: BLE001 - reported, not raised
@@ -192,7 +206,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
 
     if args.checksums and not args.dry_run:
         try:
-            manifest = write_sha256sums(files, args.checksums_out)
+            manifest = write_sha256sums(effective_files, args.checksums_out)
         except OSError as exc:
             summary["ok"] = False
             summary["errors"].append(f"checksum generation failed: {exc}")
@@ -200,7 +214,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             summary["checksums"] = {"path": str(manifest)}
 
     if args.gpg_sign and not args.dry_run:
-        targets = [args.checksums_out] if args.checksums else files
+        targets = [args.checksums_out] if args.checksums else effective_files
         for target in targets:
             try:
                 sig = gpg_detach_sign(target, key_id=config.gpg_key, gpg_path=config.gpg_path)
