@@ -12,6 +12,8 @@ Windows Authenticode + GPG release signing helper supporting both local Windows 
 - **Verification**: Verifies signatures via `signtool verify /pa /v` (or PowerShell `Get-AuthenticodeSignature`) on Windows and `osslsigncode verify` on Linux/macOS.
 - **Release bundling**: Generates standard `SHA256SUMS.txt` manifests and GPG detached signatures (`--armor --detach-sign`), with automatic Windows `keyboxd` recovery retry.
 - **Content-addressed signing cache**: Avoids re-signing unchanged binaries across incremental builds (`full` mode restores cached signed blobs by unsigned SHA-256 and skips already-signed files; `hash-only` mode skips already-signed files without storing blobs).
+- **Directory scanning & `--skip-signed`**: Pass unpacked directories directly with `-r` / `--recursive`, `--extensions`, `--exclude`, and `--skip-signed` to leave valid upstream third-party signatures untouched.
+- **TSA fallback & retries**: Configure `--fallback-timestamp-url` and `--retries` / `--retry-delay` with exponential backoff to handle transient RFC 3161 TSA or network errors in CI.
 - **GUI & Explorer Context Menu**: Optional Tkinter GUI (`win-sign-helper gui`) and HKCU-scoped right-click signing (`win-sign-helper context-menu install`).
 
 ## Installation
@@ -42,6 +44,10 @@ win-sign-helper gui
 
 # Sign with a local/CI hash cache to skip unchanged DLLs/EXEs
 win-sign-helper sign dist/*.exe dist/*.dll --cache-dir .sign-cache --verify
+
+# Recursively sign an unpacked Electron directory, skipping existing valid signatures
+win-sign-helper sign dist/win-unpacked -r --skip-signed --exclude "Uninstall*" \
+  --fallback-timestamp-url http://timestamp.digicert.com --retries 2 --cache-dir .sign-cache --verify
 
 # Inspect, prune, or clear the signing cache
 win-sign-helper cache stats --cache-dir .sign-cache

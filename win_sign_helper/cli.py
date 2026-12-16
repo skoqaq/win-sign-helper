@@ -15,7 +15,7 @@ from .cache import SignCache, VALID_CACHE_MODES
 from .checksum import verify_sha256sums, write_sha256sums
 from .config import DEFAULT_CONFIG_PATH, VALID_BACKENDS, VALID_DIGEST_ALGORITHMS, load_config
 from .gpg_sign import find_gpg, gpg_detach_sign, gpg_verify
-from .signer import find_signtool, find_ssign, sign_files, verify_file
+from .signer import discover_files, find_signtool, find_ssign, sign_files, verify_file
 
 __all__ = ["build_parser", "main"]
 
@@ -52,11 +52,23 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # -- sign ----------------------------------------------------------
-    sign = subparsers.add_parser("sign", help="Sign files with Authenticode")
-    sign.add_argument("files", nargs="+", help="Files to sign")
+    sign = subparsers.add_parser("sign", help="Sign files or directories with Authenticode")
+    sign.add_argument("files", nargs="+", help="Files or directories to sign")
+    sign.add_argument("-r", "--recursive", action="store_true", help="Recursively scan directories")
+    sign.add_argument("--extensions", default=None, help="Comma-separated extensions when scanning directories")
+    sign.add_argument("--exclude", action="append", default=[], help="Glob pattern(s) to exclude")
+    sign.add_argument("--skip-signed", action="store_true", help="Skip files with an existing valid signature")
     sign.add_argument("--backend", choices=VALID_BACKENDS, default=None)
     sign.add_argument("--thumbprint", default=None, help="Certificate SHA-1 thumbprint")
     sign.add_argument("--timestamp-url", default=None, help="RFC 3161 timestamp server")
+    sign.add_argument(
+        "--fallback-timestamp-url",
+        action="append",
+        default=None,
+        help="Fallback RFC 3161 timestamp server (repeatable)",
+    )
+    sign.add_argument("--retries", type=int, default=None, help="Retry attempts on signing failure")
+    sign.add_argument("--retry-delay", type=float, default=None, help="Base retry backoff in seconds")
     sign.add_argument("--digest", choices=VALID_DIGEST_ALGORITHMS, default=None)
     sign.add_argument("--output-dir", default=None)
     sign.add_argument("--backup", action="store_true")
@@ -140,13 +152,38 @@ def _apply_overrides(config: Any, args: argparse.Namespace) -> None:
         config.cache_dir = args.cache_dir
     if getattr(args, "cache_mode", None) is not None:
         config.cache_mode = args.cache_mode
+    if getattr(args, "fallback_timestamp_url", None) is not None:
+        config.fallback_timestamp_urls = tuple(
+            u.strip() for u in args.fallback_timestamp_url if u and u.strip()
+        )
+    if getattr(args, "retries", None) is not None:
+        if args.retries < 0:
+            raise ValueError("--retries must be >= 0")
+        config.retries = args.retries
+    if getattr(args, "retry_delay", None) is not None:
+        if args.retry_delay < 0:
+            raise ValueError("--retry-delay must be >= 0")
+        config.retry_delay = args.retry_delay
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
     config = load_config()
     _apply_overrides(config, args)
 
-    files = [str(f) for f in args.files]
+    ext_list = (
+        [e.strip() for e in args.extensions.split(",") if e.strip()]
+        if args.extensions
+        else None
+    )
+    files = discover_files(
+        args.files,
+        recursive=args.recursive,
+        extensions=ext_list,
+        exclude=args.exclude,
+    )
+    if not files:
+        raise ValueError("no signable files matched the given inputs")
+
     summary: dict[str, Any] = {
         "command": "sign",
         "files": files,
@@ -167,6 +204,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         backup=args.backup,
         dry_run=args.dry_run,
         use_cache=not args.no_cache,
+        skip_signed=args.skip_signed,
     )
     summary["results"] = results
 
@@ -183,7 +221,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         out_dir = Path(args.output_dir)
         output_mapped: set[str] = set()
         for res in results:
-            if res.get("backend") in ("ssign", "cache") and res.get("returncode") == 0:
+            if res.get("backend") in ("ssign", "cache", "skip") and res.get("returncode") == 0:
                 for path in res.get("files", []):
                     output_mapped.add(str(path))
         effective_files = [
@@ -231,6 +269,8 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             label = res["file"] or ", ".join(res["files"])
             if res.get("cached"):
                 print(f"[cache:{res['cached']}] {label}: skipped (hit)")
+            elif res.get("skipped"):
+                print(f"[skip:{res['skipped']}] {label}: skipped (valid signature)")
             else:
                 print(f"[{res['backend']}] {label}: exit {res['returncode']}")
             if res.get("stdout"):

@@ -43,6 +43,9 @@ _ENV_OVERRIDES: dict[str, str] = {
     "WIN_SIGN_GPG_PATH": "gpg_path",
     "WIN_SIGN_CACHE_DIR": "cache_dir",
     "WIN_SIGN_CACHE_MODE": "cache_mode",
+    "WIN_SIGN_FALLBACK_TSA_URLS": "fallback_timestamp_urls",
+    "WIN_SIGN_RETRIES": "retries",
+    "WIN_SIGN_RETRY_DELAY": "retry_delay",
 }
 
 #: Keys that must never be accepted from, or written to, the on-disk config.
@@ -63,6 +66,9 @@ class SignConfig:
     gpg_path: str | None = None
     cache_dir: str | None = None
     cache_mode: str = "full"
+    fallback_timestamp_urls: tuple[str, ...] = ()
+    retries: int = 0
+    retry_delay: float = 2.0
 
 
 def _field_names() -> set[str]:
@@ -146,3 +152,32 @@ def _validate(config: SignConfig) -> None:
             + ", ".join(repr(m) for m in VALID_CACHE_MODES)
         )
     config.cache_mode = cache_mode
+
+    raw_fallbacks = config.fallback_timestamp_urls
+    if isinstance(raw_fallbacks, str):
+        items = [part.strip() for part in raw_fallbacks.split(",")]
+    elif isinstance(raw_fallbacks, (list, tuple)):
+        items = [str(part).strip() for part in raw_fallbacks]
+    else:
+        raise ValueError("fallback_timestamp_urls must be a sequence or comma-separated string")
+    config.fallback_timestamp_urls = tuple(item for item in items if item)
+
+    if isinstance(config.retries, bool):
+        raise ValueError("retries must be an integer >= 0")
+    try:
+        retries_val = int(config.retries)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid retries {config.retries!r}; expected integer >= 0") from exc
+    if retries_val < 0:
+        raise ValueError(f"invalid retries {config.retries!r}; expected >= 0")
+    config.retries = retries_val
+
+    if isinstance(config.retry_delay, bool):
+        raise ValueError("retry_delay must be a number >= 0")
+    try:
+        delay_val = float(config.retry_delay)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid retry_delay {config.retry_delay!r}; expected number >= 0") from exc
+    if delay_val < 0:
+        raise ValueError(f"invalid retry_delay {config.retry_delay!r}; expected >= 0")
+    config.retry_delay = delay_val

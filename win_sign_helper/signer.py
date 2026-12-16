@@ -16,10 +16,12 @@ Two backends are supported:
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +33,7 @@ __all__ = [
     "find_signtool",
     "find_ssign",
     "resolve_backend",
+    "discover_files",
     "build_signtool_sign_cmd",
     "build_ps1_sign_cmd",
     "build_ssign_cmd",
@@ -39,6 +42,7 @@ __all__ = [
     "verify_file",
     "KITS_BIN",
     "ARCHES",
+    "DEFAULT_SIGN_EXTENSIONS",
 ]
 
 #: Root of the Windows 10/11 SDK ``bin`` directory holding ``signtool.exe``.
@@ -46,6 +50,9 @@ KITS_BIN = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")
 
 #: Architecture sub-directories, in preference order.
 ARCHES = ("x64", "arm64", "x86")
+
+#: Default signable file extensions when scanning directories.
+DEFAULT_SIGN_EXTENSIONS = (".exe", ".dll", ".msi", ".sys", ".ps1", ".node", ".ocx", ".cab")
 
 
 def _is_windows(platform_name: str | None) -> bool:
@@ -308,6 +315,101 @@ def _result(
     }
 
 
+def discover_files(
+    targets: Sequence[str | Path],
+    *,
+    recursive: bool = False,
+    extensions: Sequence[str] | None = None,
+    exclude: Sequence[str] | None = None,
+) -> list[str]:
+    """Expand file and directory targets into a deduplicated list of files to sign."""
+    if extensions is None:
+        ext_set = {e.lower() for e in DEFAULT_SIGN_EXTENSIONS}
+    else:
+        ext_set = {
+            (e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}")
+            for e in extensions
+            if e and e.strip()
+        }
+
+    exclude_patterns = [pat.strip() for pat in (exclude or ()) if pat and pat.strip()]
+
+    def _is_excluded(path_obj: Path) -> bool:
+        if not exclude_patterns:
+            return False
+        name = path_obj.name
+        posix = path_obj.as_posix()
+        return any(
+            fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(posix, pat)
+            for pat in exclude_patterns
+        )
+
+    discovered: list[str] = []
+    seen: set[str] = set()
+
+    def _append(item_str: str, path_obj: Path) -> None:
+        key = (
+            os.path.normcase(str(path_obj.resolve()))
+            if path_obj.exists()
+            else os.path.normcase(item_str)
+        )
+        if key not in seen:
+            seen.add(key)
+            discovered.append(item_str)
+
+    for raw in targets:
+        raw_str = str(raw)
+        path_obj = Path(raw_str)
+        if path_obj.is_dir():
+            iterator = path_obj.rglob("*") if recursive else path_obj.iterdir()
+            candidates = sorted(
+                (p for p in iterator if p.is_file() and p.suffix.lower() in ext_set),
+                key=lambda p: p.as_posix().lower(),
+            )
+            for candidate in candidates:
+                if not _is_excluded(candidate):
+                    _append(str(candidate), candidate)
+        else:
+            if not _is_excluded(path_obj):
+                _append(raw_str, path_obj)
+
+    return discovered
+
+
+def _candidate_tsa_urls(config: SignConfig) -> list[str]:
+    urls: list[str] = []
+    for raw in (config.timestamp_url, *config.fallback_timestamp_urls):
+        cleaned = (raw or "").strip()
+        if cleaned and cleaned not in urls:
+            urls.append(cleaned)
+    return urls or ["http://time.certum.pl"]
+
+
+def _run_with_retries(
+    cmd_builder: Any,
+    tsa_urls: Sequence[str],
+    retries: int,
+    retry_delay: float,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], subprocess.CompletedProcess[str], int]:
+    total_attempts = max(len(tsa_urls), 1 + retries)
+    last_cmd: list[str] = []
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    attempts = 0
+    for attempt in range(total_attempts):
+        attempts += 1
+        tsa = tsa_urls[attempt % len(tsa_urls)]
+        last_cmd = cmd_builder(tsa)
+        last_proc = _run(last_cmd, env)
+        if last_proc.returncode == 0:
+            break
+        if attempt + 1 < total_attempts and retry_delay > 0:
+            time.sleep(retry_delay * (2**attempt))
+    assert last_proc is not None
+    return last_cmd, last_proc, attempts
+
+
 def sign_files(
     files: Sequence[str | Path],
     config: SignConfig,
@@ -319,6 +421,7 @@ def sign_files(
     cache_dir: str | Path | None = None,
     cache_mode: str | None = None,
     use_cache: bool = True,
+    skip_signed: bool = False,
 ) -> list[dict[str, Any]]:
     """Sign ``files`` using the configured backend.
 
@@ -330,6 +433,9 @@ def sign_files(
     ``config.cache_dir``), files whose signed or unsigned SHA-256 matches an
     existing cache entry for the current certificate/digest/timestamp context
     are skipped or restored instead of calling the signing backend.
+
+    When ``skip_signed=True``, files that already carry a valid Authenticode
+    signature are skipped without invoking the signing backend.
 
     With ``dry_run=True`` nothing is executed: the commands are built and
     returned with ``returncode`` 0 and empty output, and the cache is not
@@ -354,44 +460,67 @@ def sign_files(
             config.digest_algorithm,
             config.timestamp_url,
         )
-        for path in paths:
-            src = Path(path)
-            if not src.is_file():
-                to_sign.append(path)
-                continue
+
+    for path in paths:
+        src = Path(path)
+        if not src.is_file():
+            to_sign.append(path)
+            continue
+
+        if cache is not None:
             pre_hashes[path] = sha256_file(src)
             hit = cache.lookup(src, ctx_key)
-            if hit is None:
-                to_sign.append(path)
+            if hit is not None:
+                if not dry_run:
+                    dest = (Path(output_dir) / src.name) if output_dir else src
+                    if hit.kind == "restored":
+                        cache.restore(hit, dest)
+                    elif hit.kind == "already_signed" and output_dir:
+                        if src.resolve() != dest.resolve():
+                            _atomic_copy(src, dest)
+
+                entry_res = _result(
+                    file=path,
+                    files=[path],
+                    backend="cache",
+                    command=[],
+                    returncode=0,
+                    stdout=f"cache hit ({hit.kind}): {hit.signed_sha256[:12]}",
+                    stderr="",
+                    dry_run=dry_run,
+                )
+                entry_res["cached"] = hit.kind
+                results.append(entry_res)
                 continue
 
-            if not dry_run:
-                dest = (Path(output_dir) / src.name) if output_dir else src
-                if hit.kind == "restored":
-                    cache.restore(hit, dest)
-                elif hit.kind == "already_signed" and output_dir:
+        if skip_signed and not dry_run:
+            ver = verify_file(src, config.signtool_path)
+            if ver.get("ok"):
+                if output_dir:
+                    dest = Path(output_dir) / src.name
                     if src.resolve() != dest.resolve():
                         _atomic_copy(src, dest)
+                skip_res = _result(
+                    file=path,
+                    files=[path],
+                    backend="skip",
+                    command=[],
+                    returncode=0,
+                    stdout=f"skipped (valid signature via {ver.get('method')})",
+                    stderr="",
+                    dry_run=False,
+                )
+                skip_res["skipped"] = "already_signed_valid"
+                results.append(skip_res)
+                continue
 
-            entry_res = _result(
-                file=path,
-                files=[path],
-                backend="cache",
-                command=[],
-                returncode=0,
-                stdout=f"cache hit ({hit.kind}): {hit.signed_sha256[:12]}",
-                stderr="",
-                dry_run=dry_run,
-            )
-            entry_res["cached"] = hit.kind
-            results.append(entry_res)
-    else:
-        to_sign = paths
+        to_sign.append(path)
 
     ps1_files = [p for p in to_sign if Path(p).suffix.lower() == ".ps1"]
     other_files = [p for p in to_sign if Path(p).suffix.lower() != ".ps1"]
 
     backend_results: list[dict[str, Any]] = []
+    tsa_urls = _candidate_tsa_urls(config)
 
     if backend == "ssign" and other_files:
         ssign_bin = find_ssign(config.ssign_path)
@@ -401,20 +530,39 @@ def sign_files(
                 "or place ssign.exe in the current directory"
             )
         cmd = build_ssign_cmd(ssign_bin, other_files, output_dir, backup)
-        run_env = None if dry_run else validate_ssign_env(env)
-        proc = None if dry_run else _run(cmd, run_env)
-        backend_results.append(
-            _result(
+        if dry_run:
+            res = _result(
                 file=other_files[0] if len(other_files) == 1 else "",
                 files=list(other_files),
                 backend="ssign",
                 command=cmd,
-                returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
-                stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
-                stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
-                dry_run=dry_run,
+                returncode=0,
+                stdout="",
+                stderr="",
+                dry_run=True,
             )
-        )
+        else:
+            run_env = validate_ssign_env(env)
+            cmd, proc, attempts = _run_with_retries(
+                lambda _tsa: cmd,
+                [tsa_urls[0]],
+                config.retries,
+                config.retry_delay,
+                env=run_env,
+            )
+            res = _result(
+                file=other_files[0] if len(other_files) == 1 else "",
+                files=list(other_files),
+                backend="ssign",
+                command=cmd,
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                dry_run=False,
+            )
+            if attempts > 1:
+                res["attempts"] = attempts
+        backend_results.append(res)
     elif backend == "signtool":
         signtool = find_signtool(config.signtool_path)
         if other_files and signtool is None:
@@ -423,47 +571,94 @@ def sign_files(
                 "WIN_SIGN_SIGNTOOL_PATH"
             )
         for path in other_files:
-            cmd = build_signtool_sign_cmd(
-                signtool,  # type: ignore[arg-type]
+            if dry_run:
+                cmd = build_signtool_sign_cmd(
+                    signtool,  # type: ignore[arg-type]
+                    path,
+                    config.thumbprint,
+                    config.timestamp_url,
+                    config.digest_algorithm,
+                )
+                res = _result(
+                    file=path,
+                    files=[path],
+                    backend="signtool",
+                    command=cmd,
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    dry_run=True,
+                )
+            else:
+                cmd, proc, attempts = _run_with_retries(
+                    lambda tsa, p=path: build_signtool_sign_cmd(
+                        signtool,  # type: ignore[arg-type]
+                        p,
+                        config.thumbprint,
+                        tsa,
+                        config.digest_algorithm,
+                    ),
+                    tsa_urls,
+                    config.retries,
+                    config.retry_delay,
+                )
+                res = _result(
+                    file=path,
+                    files=[path],
+                    backend="signtool",
+                    command=cmd,
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    dry_run=False,
+                )
+                if attempts > 1:
+                    res["attempts"] = attempts
+            backend_results.append(res)
+
+    for path in ps1_files:
+        if dry_run:
+            cmd = build_ps1_sign_cmd(
                 path,
                 config.thumbprint,
                 config.timestamp_url,
                 config.digest_algorithm,
             )
-            proc = None if dry_run else _run(cmd)
-            backend_results.append(
-                _result(
-                    file=path,
-                    files=[path],
-                    backend="signtool",
-                    command=cmd,
-                    returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
-                    stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
-                    stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
-                    dry_run=dry_run,
-                )
-            )
-
-    for path in ps1_files:
-        cmd = build_ps1_sign_cmd(
-            path,
-            config.thumbprint,
-            config.timestamp_url,
-            config.digest_algorithm,
-        )
-        proc = None if dry_run else _run(cmd)
-        backend_results.append(
-            _result(
+            res = _result(
                 file=path,
                 files=[path],
                 backend="powershell",
                 command=cmd,
-                returncode=0 if dry_run else proc.returncode,  # type: ignore[union-attr]
-                stdout="" if dry_run else proc.stdout,  # type: ignore[union-attr]
-                stderr="" if dry_run else proc.stderr,  # type: ignore[union-attr]
-                dry_run=dry_run,
+                returncode=0,
+                stdout="",
+                stderr="",
+                dry_run=True,
             )
-        )
+        else:
+            cmd, proc, attempts = _run_with_retries(
+                lambda tsa, p=path: build_ps1_sign_cmd(
+                    p,
+                    config.thumbprint,
+                    tsa,
+                    config.digest_algorithm,
+                ),
+                tsa_urls,
+                config.retries,
+                config.retry_delay,
+            )
+            res = _result(
+                file=path,
+                files=[path],
+                backend="powershell",
+                command=cmd,
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                dry_run=False,
+            )
+            if attempts > 1:
+                res["attempts"] = attempts
+        backend_results.append(res)
 
     if cache is not None and not dry_run:
         for res in backend_results:
