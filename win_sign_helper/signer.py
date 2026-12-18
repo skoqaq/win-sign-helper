@@ -143,7 +143,7 @@ def resolve_backend(
     ``signtool`` so the caller can produce a precise "not found" error later.
     """
     normalized = (backend or "").strip().lower()
-    if normalized in ("signtool", "ssign"):
+    if normalized in ("signtool", "ssign", "remote"):
         return normalized
     if normalized != "auto":
         raise ValueError(f"unknown backend: {backend!r}")
@@ -563,6 +563,19 @@ def sign_files(
             if attempts > 1:
                 res["attempts"] = attempts
         backend_results.append(res)
+    elif backend == "remote" and other_files:
+        from .remote import remote_sign_file
+
+        for path in other_files:
+            res = remote_sign_file(
+                path,
+                config,
+                output_dir=output_dir,
+                backup=backup,
+                dry_run=dry_run,
+                env=env,
+            )
+            backend_results.append(res)
     elif backend == "signtool":
         signtool = find_signtool(config.signtool_path)
         if other_files and signtool is None:
@@ -670,7 +683,7 @@ def sign_files(
                     continue
                 signed_path = (
                     (Path(output_dir) / Path(path).name)
-                    if (res["backend"] == "ssign" and output_dir)
+                    if (res["backend"] in ("ssign", "remote") and output_dir)
                     else Path(path)
                 )
                 if signed_path.is_file():
