@@ -13,8 +13,15 @@ from typing import Any, Sequence
 from . import __version__, context_menu
 from .cache import SignCache, VALID_CACHE_MODES
 from .checksum import verify_sha256sums, write_sha256sums
-from .config import DEFAULT_CONFIG_PATH, VALID_BACKENDS, VALID_DIGEST_ALGORITHMS, load_config
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    VALID_BACKENDS,
+    VALID_DIGEST_ALGORITHMS,
+    VALID_REMOTE_MODES,
+    load_config,
+)
 from .gpg_sign import find_gpg, gpg_detach_sign, gpg_verify
+from .remote import DEFAULT_MAX_UPLOAD_MB, DEFAULT_REMOTE_HOST, DEFAULT_REMOTE_PORT, serve
 from .signer import discover_files, find_signtool, find_ssign, sign_files, verify_file
 
 __all__ = ["build_parser", "main"]
@@ -80,6 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("--cache-dir", default=None, help="Directory for signing hash cache")
     sign.add_argument("--cache-mode", choices=VALID_CACHE_MODES, default=None)
     sign.add_argument("--no-cache", action="store_true", help="Disable signing hash cache for this run")
+    sign.add_argument("--remote-url", default=None, help="Remote signing server base URL")
+    sign.add_argument("--remote-mode", choices=VALID_REMOTE_MODES, default=None, help="Remote signing mode")
+    sign.add_argument("--remote-timeout", type=float, default=None, help="Remote request timeout in seconds")
+    sign.add_argument("--remote-cert", default=None, help="Local public .cer file for remote digest mode")
     sign.add_argument("--dry-run", action="store_true", help="Build commands without running them")
     sign.add_argument("--json", action="store_true", dest="as_json")
 
@@ -134,6 +145,39 @@ def build_parser() -> argparse.ArgumentParser:
     cache_clear.add_argument("--cache-dir", default=None)
     cache_clear.add_argument("--json", action="store_true", dest="as_json")
 
+    # -- serve ---------------------------------------------------------
+    srv = subparsers.add_parser("serve", help="Run remote Authenticode signing HTTP server")
+    srv.add_argument("--host", default=DEFAULT_REMOTE_HOST, help="Bind host (default: 127.0.0.1)")
+    srv.add_argument("--port", type=int, default=DEFAULT_REMOTE_PORT, help="Bind port (default: 8787)")
+    srv.add_argument("--backend", choices=("auto", "signtool", "ssign"), default=None)
+    srv.add_argument("--thumbprint", default=None, help="Certificate SHA-1 thumbprint")
+    srv.add_argument("--timestamp-url", default=None, help="RFC 3161 timestamp server")
+    srv.add_argument(
+        "--fallback-timestamp-url",
+        action="append",
+        default=None,
+        help="Fallback RFC 3161 timestamp server (repeatable)",
+    )
+    srv.add_argument("--retries", type=int, default=None, help="Retry attempts on signing failure")
+    srv.add_argument("--retry-delay", type=float, default=None, help="Base retry backoff in seconds")
+    srv.add_argument("--digest", choices=VALID_DIGEST_ALGORITHMS, default=None)
+    srv.add_argument("--cache-dir", default=None, help="Server-side signing hash cache directory")
+    srv.add_argument("--cache-mode", choices=VALID_CACHE_MODES, default=None)
+    srv.add_argument("--public-cert", default=None, help="Public .cer certificate served at /v1/cert")
+    srv.add_argument(
+        "--max-mb",
+        type=float,
+        default=DEFAULT_MAX_UPLOAD_MB,
+        help="Maximum upload size in MiB for /v1/sign-file",
+    )
+    srv.add_argument("--extensions", default=None, help="Comma-separated allowed file extensions")
+    srv.add_argument("--audit-log", default=None, help="JSONL audit log file path")
+    srv.add_argument(
+        "--allow-no-auth",
+        action="store_true",
+        help="Allow unauthenticated requests (loopback hosts only)",
+    )
+
     return parser
 
 
@@ -164,6 +208,16 @@ def _apply_overrides(config: Any, args: argparse.Namespace) -> None:
         if args.retry_delay < 0:
             raise ValueError("--retry-delay must be >= 0")
         config.retry_delay = args.retry_delay
+    if getattr(args, "remote_url", None) is not None:
+        config.remote_url = args.remote_url.strip().rstrip("/") or None
+    if getattr(args, "remote_mode", None) is not None:
+        config.remote_mode = args.remote_mode
+    if getattr(args, "remote_timeout", None) is not None:
+        if args.remote_timeout <= 0:
+            raise ValueError("--remote-timeout must be > 0")
+        config.remote_timeout = args.remote_timeout
+    if getattr(args, "remote_cert", None) is not None:
+        config.remote_cert_path = args.remote_cert.strip() or None
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
@@ -221,7 +275,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         out_dir = Path(args.output_dir)
         output_mapped: set[str] = set()
         for res in results:
-            if res.get("backend") in ("ssign", "cache", "skip") and res.get("returncode") == 0:
+            if res.get("backend") in ("ssign", "remote", "cache", "skip") and res.get("returncode") == 0:
                 for path in res.get("files", []):
                     output_mapped.add(str(path))
         effective_files = [
@@ -430,11 +484,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "thumbprint_set": bool(config.thumbprint),
             "cache_dir": config.cache_dir,
             "cache_mode": config.cache_mode,
+            "remote_url": config.remote_url,
+            "remote_mode": config.remote_mode,
         },
         "credentials": {
             "CERTUM_EMAIL_set": bool(os.environ.get("CERTUM_EMAIL", "").strip()),
             "CERTUM_OTP_set": bool(os.environ.get("CERTUM_OTP", "").strip()),
             "CERTUM_TOKEN_set": bool(os.environ.get("CERTUM_TOKEN", "").strip()),
+            "WIN_SIGN_REMOTE_TOKEN_set": bool(os.environ.get("WIN_SIGN_REMOTE_TOKEN", "").strip()),
         },
     }
 
@@ -511,6 +568,29 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    config = load_config()
+    if config.backend == "remote" and args.backend is None:
+        config.backend = "auto"
+    _apply_overrides(config, args)
+    ext_list = (
+        [e.strip() for e in args.extensions.split(",") if e.strip()]
+        if args.extensions
+        else None
+    )
+    serve(
+        config,
+        host=args.host,
+        port=args.port,
+        allow_no_auth=args.allow_no_auth,
+        public_cert_path=args.public_cert,
+        max_upload_mb=args.max_mb,
+        allowed_extensions=ext_list,
+        audit_log_path=args.audit_log,
+    )
+    return 0
+
+
 _HANDLERS = {
     "sign": _cmd_sign,
     "verify": _cmd_verify,
@@ -519,6 +599,7 @@ _HANDLERS = {
     "gui": _cmd_gui,
     "context-menu": _cmd_context_menu,
     "cache": _cmd_cache,
+    "serve": _cmd_serve,
 }
 
 
