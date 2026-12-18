@@ -199,6 +199,7 @@ class RemoteLoopbackServerTests(unittest.TestCase):
         self.assertEqual(lines[0]["filename"], "app.exe")
 
     def test_sign_file_security_validations(self) -> None:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         # 1. Disallowed extension -> 415
         req = urllib.request.Request(
             f"{self.base_url}/v1/sign-file",
@@ -210,7 +211,7 @@ class RemoteLoopbackServerTests(unittest.TestCase):
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(req, timeout=5)
+            opener.open(req, timeout=5)
         self.assertEqual(ctx.exception.code, 415)
 
         # 2. Oversized upload -> 413
@@ -224,7 +225,7 @@ class RemoteLoopbackServerTests(unittest.TestCase):
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx_big:
-            urllib.request.urlopen(req_big, timeout=5)
+            opener.open(req_big, timeout=5)
         self.assertEqual(ctx_big.exception.code, 413)
 
         # 3. SHA-256 mismatch -> 400
@@ -239,7 +240,7 @@ class RemoteLoopbackServerTests(unittest.TestCase):
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx_sha:
-            urllib.request.urlopen(req_bad_sha, timeout=5)
+            opener.open(req_bad_sha, timeout=5)
         self.assertEqual(ctx_sha.exception.code, 400)
 
     def test_sign_digest_endpoint_and_client_flow(self) -> None:
