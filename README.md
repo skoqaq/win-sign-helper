@@ -88,3 +88,21 @@ The repository includes `.github/workflows/ssign-cloud-test.yml` to test cloud s
    - `CERTUM_EMAIL`: Your Certum SimplySign account email.
    - `CERTUM_OTP`: Your Base32 TOTP seed (or `otpauth://` URI). Never store `CERTUM_OTP` in repository files or commit history.
 4. Trigger **Actions -> SimplySign (ssign) Cloud Signing Test & Release -> Run workflow** (or push a `v*` tag).
+
+## Remote Signing Server & Client (`serve` / `--backend remote`)
+
+Keep `CERTUM_OTP` or hardware certificates on your own host/VPS and issue revocable Bearer tokens to CI or local machines:
+
+```powershell
+# On the signing host (e.g. headless Linux VPS with ssign, or Windows with signtool)
+$env:WIN_SIGN_REMOTE_TOKEN = "your-long-random-token"
+win-sign-helper serve --host 127.0.0.1 --port 8787 --backend ssign --cache-dir /var/cache/win-sign --audit-log /var/log/win-sign-audit.jsonl
+
+# On the client (full-file mode, or digest mode via signtool /dg + /ds + /di when server runs signtool)
+$env:WIN_SIGN_REMOTE_TOKEN = "your-long-random-token"
+win-sign-helper sign --backend remote --remote-url https://sign.example.com --remote-mode auto dist/app.exe --verify
+```
+
+- `WIN_SIGN_REMOTE_URL`, `WIN_SIGN_REMOTE_MODE` (`auto` | `digest` | `file`), `WIN_SIGN_REMOTE_TIMEOUT`, and `WIN_SIGN_REMOTE_CERT` can be configured via env or `~/.win-sign-helper.json`.
+- `WIN_SIGN_REMOTE_TOKEN` / `WIN_SIGN_REMOTE_TOKENS` are only read from process environment variables and never persisted to disk.
+- Expose `127.0.0.1:8787` behind HTTPS (such as Nginx reverse proxy) when serving over the network.

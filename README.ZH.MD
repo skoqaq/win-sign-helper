@@ -120,3 +120,20 @@ win-sign-helper cache clear --cache-dir .sign-cache
    - `CERTUM_EMAIL`：Certum SimplySign 账号邮箱。
    - `CERTUM_OTP`：Base32 格式的 TOTP 种子（或完整 `otpauth://` URI）。切勿将 `CERTUM_OTP` 写入代码库或提交历史。
 4. 在 **Actions -> SimplySign (ssign) Cloud Signing Test & Release -> Run workflow** 手动触发工作流（或推送 `v*` 标签自动签名并发布 Release）。
+
+## 远程签名服务端与客户端（`serve` / `--backend remote`）
+
+如果希望将 `CERTUM_OTP` 或本地证书彻底留在自己控制的 VPS / 主机上，只向 CI 或工作机分发可随时吊销的 Bearer Token，可以直接使用内置远程签名模式：
+
+```powershell
+# 服务端（例如跑在无头 Linux VPS 上配合 ssign，或 Windows 主机配合 signtool）
+$env:WIN_SIGN_REMOTE_TOKEN = "your-long-random-token"
+win-sign-helper serve --host 127.0.0.1 --port 8787 --backend ssign --cache-dir /var/cache/win-sign --audit-log /var/log/win-sign-audit.jsonl
+
+# 客户端（file 模式整包上传；若服务端为 Windows signtool，auto/digest 模式可本地 /dg 算摘要再 /di 回填）
+$env:WIN_SIGN_REMOTE_TOKEN = "your-long-random-token"
+win-sign-helper sign --backend remote --remote-url https://sign.example.com --remote-mode auto dist/app.exe --verify
+```
+
+- 支持 `WIN_SIGN_REMOTE_URL`、`WIN_SIGN_REMOTE_MODE`（`auto` / `digest` / `file`）、`WIN_SIGN_REMOTE_TIMEOUT`、`WIN_SIGN_REMOTE_CERT` 环境变量与配置项；`WIN_SIGN_REMOTE_TOKEN` / `WIN_SIGN_REMOTE_TOKENS` 仅从环境变量读取，绝不落盘。
+- 公网部署时建议保持 `--host 127.0.0.1`，由 Nginx 反代提供 HTTPS，并开启 `--audit-log` 记录文件 SHA-256 审计日志。

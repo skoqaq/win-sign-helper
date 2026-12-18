@@ -197,6 +197,7 @@ class DoctorTests(unittest.TestCase):
             "CERTUM_EMAIL": "user@example.com",
             "CERTUM_OTP": "super-secret-otp",
             "CERTUM_TOKEN": "super-secret-token",
+            "WIN_SIGN_REMOTE_TOKEN": "",
         }
         with mock.patch.dict(os.environ, env, clear=False):
             with mock.patch.object(cli, "load_config", side_effect=lambda *a, **k: SignConfig()):
@@ -211,7 +212,12 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("exists", payload["config"])
         self.assertEqual(
             payload["credentials"],
-            {"CERTUM_EMAIL_set": True, "CERTUM_OTP_set": True, "CERTUM_TOKEN_set": True},
+            {
+                "CERTUM_EMAIL_set": True,
+                "CERTUM_OTP_set": True,
+                "CERTUM_TOKEN_set": True,
+                "WIN_SIGN_REMOTE_TOKEN_set": False,
+            },
         )
 
         blob = json.dumps(payload) + err
