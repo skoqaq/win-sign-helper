@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in win-sign-helper
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the issue clearly. **Never paste `CERTUM_OTP`, `CERTUM_TOKEN`, `WIN_SIGN_REMOTE_TOKEN`, or private keys.**
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Ubuntu / Debian / WSL2)
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Signing Backend
+      options:
+        - auto
+        - signtool
+        - ssign
+        - remote
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: win-sign-helper & Python Version
+      placeholder: e.g. win-sign-helper 0.3.0 / Python 3.12
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Command & Sanitized Output
+      description: Paste the command and output from `win-sign-helper doctor --json` or `--dry-run` (redact any secrets or personal emails).
+      render: shell
