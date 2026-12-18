@@ -24,12 +24,14 @@ __all__ = [
     "VALID_BACKENDS",
     "VALID_CACHE_MODES",
     "VALID_DIGEST_ALGORITHMS",
+    "VALID_REMOTE_MODES",
 ]
 
 DEFAULT_CONFIG_PATH = Path.home() / ".win-sign-helper.json"
 
-VALID_BACKENDS = ("auto", "signtool", "ssign")
+VALID_BACKENDS = ("auto", "signtool", "ssign", "remote")
 VALID_DIGEST_ALGORITHMS = ("sha256", "sha384", "sha512")
+VALID_REMOTE_MODES = ("auto", "digest", "file")
 
 #: Environment variable -> ``SignConfig`` field name.
 _ENV_OVERRIDES: dict[str, str] = {
@@ -46,10 +48,16 @@ _ENV_OVERRIDES: dict[str, str] = {
     "WIN_SIGN_FALLBACK_TSA_URLS": "fallback_timestamp_urls",
     "WIN_SIGN_RETRIES": "retries",
     "WIN_SIGN_RETRY_DELAY": "retry_delay",
+    "WIN_SIGN_REMOTE_URL": "remote_url",
+    "WIN_SIGN_REMOTE_MODE": "remote_mode",
+    "WIN_SIGN_REMOTE_TIMEOUT": "remote_timeout",
+    "WIN_SIGN_REMOTE_CERT": "remote_cert_path",
 }
 
 #: Keys that must never be accepted from, or written to, the on-disk config.
-_FORBIDDEN_KEYS = frozenset({"CERTUM_OTP", "CERTUM_TOKEN"})
+_FORBIDDEN_KEYS = frozenset(
+    {"CERTUM_OTP", "CERTUM_TOKEN", "WIN_SIGN_REMOTE_TOKEN", "WIN_SIGN_REMOTE_TOKENS"}
+)
 
 
 @dataclass
@@ -69,6 +77,10 @@ class SignConfig:
     fallback_timestamp_urls: tuple[str, ...] = ()
     retries: int = 0
     retry_delay: float = 2.0
+    remote_url: str | None = None
+    remote_mode: str = "auto"
+    remote_timeout: float = 120.0
+    remote_cert_path: str | None = None
 
 
 def _field_names() -> set[str]:
@@ -181,3 +193,31 @@ def _validate(config: SignConfig) -> None:
     if delay_val < 0:
         raise ValueError(f"invalid retry_delay {config.retry_delay!r}; expected >= 0")
     config.retry_delay = delay_val
+
+    remote_mode = (config.remote_mode or "").strip().lower()
+    if remote_mode not in VALID_REMOTE_MODES:
+        raise ValueError(
+            f"invalid remote_mode {config.remote_mode!r}; expected one of "
+            + ", ".join(repr(m) for m in VALID_REMOTE_MODES)
+        )
+    config.remote_mode = remote_mode
+
+    if isinstance(config.remote_timeout, bool):
+        raise ValueError("remote_timeout must be a number > 0")
+    try:
+        timeout_val = float(config.remote_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid remote_timeout {config.remote_timeout!r}; expected number > 0"
+        ) from exc
+    if timeout_val <= 0:
+        raise ValueError(f"invalid remote_timeout {config.remote_timeout!r}; expected > 0")
+    config.remote_timeout = timeout_val
+
+    if config.remote_url is not None:
+        cleaned_url = str(config.remote_url).strip().rstrip("/")
+        config.remote_url = cleaned_url or None
+
+    if config.remote_cert_path is not None:
+        cleaned_cert = str(config.remote_cert_path).strip()
+        config.remote_cert_path = cleaned_cert or None
