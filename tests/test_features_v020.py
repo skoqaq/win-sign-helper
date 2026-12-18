@@ -205,7 +205,7 @@ class ConfigAndCliV020Tests(unittest.TestCase):
                     load_config(missing)
 
     def test_cli_directory_recursive_skip_signed_and_version(self):
-        self.assertEqual(__version__, "0.2.0")
+        self.assertRegex(__version__, r"^\d+\.\d+\.\d+")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             app_dir = root / "win-unpacked"

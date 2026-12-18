@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "win-sign-helper"
-version = "0.2.0"
+version = "0.3.0"
 description = "Windows Authenticode (signtool / Certum SimplySign ssign) & GPG release signing helper"
 readme = "README.md"
 license = "MIT"
